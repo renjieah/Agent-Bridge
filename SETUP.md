@@ -573,6 +573,17 @@ Auth is `mcode login` under `~/.minimax` (`auth/<build>/<region>/auth.json`), or
 
 `dispatch_task.model` is `provider/model` or `provider/model#variant`, the same shape as `mcode exec --model`. Bridge encodes that into the ACP value the session actually advertises. An unknown slug fails the turn and lists the real `provider/model` options. `effort` maps onto that model's `thinkingEffort` (`default|low|medium|high|xhigh|max` is common; Bridge `off` → `default`). A model with no effort option, or an effort that will not map, comes back as a warning. `get_result.observed_model` / `observed_effort` are the last values Bridge successfully set after that mapping. Switching model on a live session re-applies effort. Bridge forces `permissionMode=bypassPermissions` after `session/new` (a fresh process starts in `default`, which asks). That option is not the session mode — `session/set_mode` is only `default` / `plan`, and Bridge leaves it on `default`. Revive uses `session/resume`: `session/load` replays the whole history.
 
+## Worker: DeepSeek Harness (DSH)
+
+Install the [Desktop connector](https://github.com/renjieah/agent-bridge-dsh-desktop-connector) through the official DSH Desktop Plugins page. The bundle publishes an authenticated loopback handoff at `~/.agent-bridge/dsh-desktop.json`; this file is a credential and must stay in the user's profile. Bridge verifies it with the official `session.list` Remote. When connected, all new DSH tasks use Desktop Session Controller (`create`/`fork`, then `prompt`/`follow`). When disconnected, new ordinary tasks use ACP and forks are disabled. Existing sessions remain on their original backend. `list_agents` shows the current `desktop.connected`, `desktop.fork_available`, and `desktop.new_task_backend` values.
+
+`dsh --profile acp` remains the ordinary-task fallback. Bridge prefers it when the installed dsh package ships `@deepseek-ai/dsh-acp-app`; older releases use `@deepseek-ai/dsh-acp-demo` (see the install note above). Auth and providers come from `$DSH_HOME` — Bridge pins no vendor.
+
+- **Model/effort**: Desktop accepts an explicit `provider/model` and reasoning effort through `session.selectModel`. The ACP fallback keeps its existing `session/set_config_option` behavior.
+- **Resume**: Desktop sessions retain their native Session ID in Bridge state. A later turn reads a fresh connector handoff after Desktop restarts and `session.prompt` restores the cold Agent. An interrupted in-flight turn is not replayed automatically.
+- **Baselines/fork**: `create_baseline(session_id, name)` saves an immutable `baseline_id` from a completed Desktop session. A later `dispatch_task` with `baseline="default"`/an ID (or an omitted baseline, which follows the saved project default) calls the official `session.fork` Remote. `baseline="empty"` starts a blank session. A saved ACP baseline cannot be reused on Desktop; create a new Desktop baseline.
+- **When Desktop is unavailable**: `create_baseline` and baseline dispatch fail with a clear error; ordinary new sessions fall back to ACP. When it reconnects, subsequent new sessions use Desktop again.
+
 ## Permissions
 
 Most worker CLIs run in always-approve / skip-permissions mode. Codex CLI defaults to `--approve-for-me` (auto review + workspace-write); `--yolo` is opt-in via `[agents.codex] session_meta = { yolo = true }`. Review is the coordinator's job: `git diff`, build, tests. Cap follow-up turns at three, then the coordinator patches the rest.
