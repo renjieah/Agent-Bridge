@@ -7,6 +7,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, Elicit, MCPServer, Resolve
@@ -18,9 +19,18 @@ from agent_bridge.dispatch_guard import (
     requires_confirmation,
 )
 from agent_bridge.logging_setup import setup_logging
-from agent_bridge.models import DEFAULT_WAIT_SEC
+from agent_bridge.models import DEFAULT_WAIT_SEC, iso
 from agent_bridge.paths import ensure_home
 from agent_bridge.registry import RESULT_PAGE_MAX_CHARS, Registry
+from agent_bridge.watch import (
+    HOSTS,
+    default_receipt_path,
+    display_command,
+    load_state_files,
+    parse_task_ids,
+    spawn_watcher,
+    watch_argv,
+)
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True,
@@ -326,6 +336,115 @@ async def wait_task(ctx: Context, task_id: str, timeout_sec: float = DEFAULT_WAI
     try:
         result = await _registry(ctx).wait_task(task_id, timeout_sec=timeout_sec)
         return {"ok": True, **result}
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool()
+async def watch_tasks(
+    ctx: Context,
+    task_ids: list[str],
+    host: str = "claude",
+    timeout_sec: float = 600.0,
+    interval_sec: float = 2.0,
+    receipt: str | None = None,
+    session_id: str | None = None,
+    thread: str | None = None,
+) -> dict[str, Any]:
+    """Wait for a batch of tasks WITHOUT holding the turn. Returns immediately with the exact command to run in the background (host claude) or a detached watcher pid plus receipt path (host codex/kimi). One merged report is emitted only after every task is terminal — chatty per-task polling is exactly what this replaces. host claude: run the returned command with the host's background-Bash tool; its exit is the notification, so no model turn is burned while waiting. host codex: delivery uses the codex-app-tools pipe (needs CODEX_APP_TOOLS_PIPE_PATH and CODEX_THREAD_ID from inside the Codex host); host kimi: delivery POSTs into the live Kimi session named by session_id. codex/kimi receipts are single-use: the same receipt path is refused so a batch is never reported twice, and delivery_unconfirmed is never resent automatically. Use wait_task loops only when the very next step depends on the result inside this turn."""
+    try:
+        registry = _registry(ctx)
+        ids = parse_task_ids(task_ids)
+        if host not in HOSTS:
+            raise ValueError(f"host must be one of {', '.join(HOSTS)}")
+        if timeout_sec <= 0 or interval_sec <= 0:
+            raise ValueError("timeout_sec and interval_sec must be positive")
+        if host == "kimi" and not session_id:
+            raise ValueError("host=kimi needs session_id (the live Kimi Code session to inject into)")
+        if host == "codex":
+            thread = thread or os.environ.get("CODEX_THREAD_ID")
+            if not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH") or not thread:
+                raise ValueError(
+                    "host=codex needs CODEX_APP_TOOLS_PIPE_PATH and CODEX_THREAD_ID; call it from the "
+                    "Codex host that owns the target thread, or use host=claude and wait in the foreground"
+                )
+        known = set(registry.tasks)
+        if not set(ids) <= known:
+            for row in load_state_files(registry.home / "state.json"):
+                task_id = row.get("task_id")
+                if isinstance(task_id, str):
+                    known.add(task_id)
+        unknown = [task_id for task_id in ids if task_id not in known]
+        if unknown:
+            raise ValueError(f"unknown task_id(s): {', '.join(unknown)}; dispatch the task first")
+        receipt_path = Path(receipt) if receipt else None
+        if receipt_path is None and host in {"codex", "kimi"}:
+            receipt_path = default_receipt_path(ids, host=host, home=registry.home)
+        argv = watch_argv(
+            ids,
+            host=host,
+            timeout_sec=timeout_sec,
+            interval_sec=interval_sec,
+            receipt=receipt_path,
+            state=registry.home / "state.json",
+            results_dir=registry.home / "results",
+            session_id=session_id,
+            thread=thread,
+        )
+        command = display_command(argv)
+        base: dict[str, Any] = {
+            "ok": True,
+            "host": host,
+            "blocking": False,
+            "task_ids": ids,
+            "receipt": str(receipt_path) if receipt_path else None,
+            "command": command,
+            "timeout_sec": timeout_sec,
+            "interval_sec": interval_sec,
+            "exit_codes": {
+                "0": "every task completed",
+                "3": "a terminal task is not completed",
+                "4": "timeout",
+                "2": "bad arguments, lost task, or delivery failure",
+            },
+        }
+        if host == "claude":
+            return {
+                **base,
+                "pid": None,
+                "run_in_background": {
+                    "tool": "Bash",
+                    "command": command,
+                    "instruction": (
+                        "Run this with the host's background command tool (Claude Code: Bash with "
+                        "run_in_background=true; do not poll its output). The command exiting is the "
+                        "return notification; do not also wait for it in the foreground, and do not start "
+                        "a second watcher for the same batch."
+                    ),
+                },
+                "notes": [
+                    "Claude Code can only wait on background commands started by this session: a new "
+                    "session or a host restart needs a new watch_tasks call.",
+                ],
+            }
+        pid = spawn_watcher(argv, log_path=registry.home / "logs" / "watch.log")
+        return {
+            **base,
+            "pid": pid,
+            "started_at": iso(),
+            "delivery": "detached",
+            "notes": [
+                "The watcher is already running detached; pid and receipt identify it. Do not wait on it "
+                "in the foreground.",
+                (
+                    "A Codex host restart invalidates the app-tools pipe: the receipt stops at "
+                    "delivery_unconfirmed/failed and a new watcher with a new receipt path must be started "
+                    "from the restarted host."
+                )
+                if host == "codex"
+                else "Kimi REST delivery retries at most 3 times and records failed in the receipt.",
+            ],
+        }
     except Exception as exc:
         return _error(exc)
 

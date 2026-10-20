@@ -40,6 +40,8 @@ Usage:
   agent-bridge --version       print the installed version
   agent-bridge upgrade         one-command update (close coordinators first)
   agent-bridge install-skill   copy the coordinator skill into host skill dirs
+  agent-bridge watch --tasks task_a,task_b [--host claude|codex|kimi]
+                               wait for tasks off-turn; one merged report on exit
   agent-bridge help            this text
 
 Install:
@@ -52,6 +54,14 @@ ordinary restarts leave your local edits alone.
 
 Update:
   agent-bridge upgrade
+
+Return channel (off-turn waiting):
+  agent-bridge watch --tasks task_abc,task_def --host claude --timeout 600
+  Runs as a host background command: its exit is the notification on Claude Code.
+  --host codex delivers through the codex-app-tools pipe, --host kimi through the
+  local Kimi server; both need a fresh --receipt path to prevent double delivery.
+  Exit codes: 0 every task completed, 3 a terminal task is not completed,
+  4 timeout, 2 bad arguments / lost tasks / delivery failure.
 """
 
 
@@ -248,4 +258,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(note)
         print("restart each coordinator so it reconnects")
         return
+    if command in {"watch", "--watch"}:
+        from agent_bridge.watch import watch_cli
+
+        raise SystemExit(watch_cli(args[1:]))
     raise SystemExit(f"unknown command: {command}\n{HELP}")

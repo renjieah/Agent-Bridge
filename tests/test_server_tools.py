@@ -30,6 +30,7 @@ def test_tools_registered():
         "set_default_baseline",
         "set_preferences",
         "wait_task",
+        "watch_tasks",
     ]
 
 

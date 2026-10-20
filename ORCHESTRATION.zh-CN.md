@@ -77,6 +77,19 @@ Claude 的 `quota.status` 只汇总通用的 `5h` / `weekly` 额度。派发前�
 5. 验收不通过时，用同一个 `session_id` 再 `dispatch_task`，并列出具体问题。最多跟进三轮。之后你自己改，并告诉用户。
 6. 结束后总结 diff、剩余风险、用了哪个 Worker。不再需要时调用 `end_session`。
 
+## 返回通道（不占回合地等结果）
+
+`wait_task` 在回合内轮询，`watch_tasks` 把等待挪到回合外。
+
+- 下一步就在本回合内依赖结果时，用 `wait_task` 循环；超时不是失败，继续调。
+- 一批任务已派出、本回合又不需要它们的返回值时，用 `watch_tasks(task_ids, host=..., timeout_sec=...)`。它立刻返回：
+  - `claude`——把返回的 `run_in_background.command` 交给宿主后台 Bash 跑；**进程退出本身就是回注**，等待期间不占模型回合。只能等本会话发起的后台命令，换会话或宿主重启要重新发起。
+  - `codex`——服务端分离启动 watcher，返回 `pid` 与 `receipt`；全部终态后经 codex-app-tools 管道 `send_message_to_thread`（`callerSource:"codex"`）投回本线程。需要 `CODEX_APP_TOOLS_PIPE_PATH` / `CODEX_THREAD_ID`；Codex 宿主重启后旧管道失效，要从新宿主环境换新收据重新发起。
+  - `kimi`——分离 watcher，全部终态后把合并通知 POST 到 `session_id` 指定的活会话（必填），最多重试 3 次。
+- 只有整批都到终态才输出一次合并报告；退出码 `0` 全 completed、`3` 有非 completed 终态、`4` 超时、`2` 参数错误/任务在 `state.json` 与 `results/` 都找不到/投递失败。Codex 与 Kimi 的收据单次，`delivery_unconfirmed` 不自动重发；`state.json` 丢任务时退回 `results/task_<id>.txt`，并标 `persisted=false`。
+- 回注只是"结果可取"的信号：仍要 `get_result`，再用自己的 `git diff` 和测试复核。
+- 命令行等价形式：`agent-bridge watch --tasks id[,id...] --host claude|codex|kimi [--timeout 600] [--interval 2] [--receipt 路径]`。
+
 不要去操作 Worker 的图形界面。已经打开的 Grok TUI 不会跟着 ACP 回合实时刷新；用户重启 Grok Build 即可看到同一会话。会话续上是 Bridge 的事。
 
 ACP 失败保留字符串 `error`，并可附带 `failure`。`failure.prompt_may_have_been_sent=true` 或没有诊断证据时，不要盲目重发；false 也不保证初始化没有副作用或重试安全。Bridge 不自动重试 prompt。诊断字段详见 SETUP.md。

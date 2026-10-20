@@ -73,6 +73,16 @@ In `auto`/`eager`, tell the user after the fact. In `manual`, their explicit req
 5. If review fails, `dispatch_task` again on the same `session_id` with a concrete problem list. At most three follow-ups, then fix it yourself.
 6. Summarize the diff, leftover risk, and worker usage. `end_session` when the worker is no longer needed.
 
+## Return channel (not holding the turn)
+
+`wait_task` polls inside the turn; `watch_tasks` moves the wait out of it and returns immediately. Use it when a batch is already dispatched and this turn does not need the result.
+
+- Claude Code: run the returned `run_in_background.command`; the process exiting is the return notification.
+- Codex: a detached watcher delivers through the codex-app-tools pipe (`CODEX_APP_TOOLS_PIPE_PATH` / `CODEX_THREAD_ID`; a host restart invalidates the pipe).
+- Kimi: a detached watcher POSTs into the `session_id` you pass (required).
+
+One merged report only when every task is terminal; exit codes 0/3/4/2; codex/kimi receipts are single-use and `delivery_unconfirmed` is never resent. The report only says the result is ready: still call `get_result` and verify with your own `git diff` and tests. CLI: `agent-bridge watch --tasks id[,id...] --host claude|codex|kimi`.
+
 Do not drive worker GUIs or CLIs. Session resume is Bridge's job.
 
 ACP `failure` supplements string `error` (fields: SETUP.md). Missing evidence or `failure.prompt_may_have_been_sent=true` forbids blind replay; false does not prove retry safety. Bridge never auto-retries prompts.

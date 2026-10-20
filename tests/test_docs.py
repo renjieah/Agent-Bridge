@@ -73,8 +73,11 @@ def test_setup_zcode_points_at_mcp_settings_not_plugin_marketplace():
 
 
 def test_orchestration_english_stays_under_char_budget():
+    # The rulebook is copied into projects as AGENTS.md, so it must stay short.
+    # Raised from 10500 when the return channel (watch_tasks / agent-bridge watch)
+    # earned its own section; keep new prose tight.
     text = _read("ORCHESTRATION.md")
-    assert len(text) <= 10500
+    assert len(text) <= 11500
 
 
 def test_readme_explains_coordinator_modes():
