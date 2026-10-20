@@ -258,3 +258,127 @@ $ uv run --extra dev pytest tests/test_watch.py::test_running_task_times_out -q
 **读数（实测）**：`768 passed, 11 subtests passed`；`ruff` 全过、`mypy` 43 文件无问题；MCP 工具 15 个（原 14 个一个不少 + `watch_tasks`）；6 个提交（2 个变基重放 + 4 个新增/测试）+ 本交付提交。
 
 **待裁**：codex/kimi 的真宿主回注验证、`service_tier` 是否仍需移植、ORCHESTRATION 字数预算，需主线在全机空闲安装后决定。
+
+---
+
+## 返修1（2026-10-20 主线验收追加）
+
+**起点**：`HEAD=e66f7e4`、`git status` 干净（开工前已确认）。本轮在同一分支追加提交，不 amend、不 push；仍未安装、未改动 `~/.agent-bridge` 与已装 Bridge。
+
+**提交**：
+
+| 提交 | 内容 |
+|---|---|
+| `ea41b0d` | 返修1：auto 识别、4h 默认超时、三份旧脚本薄壳、文档与测试 |
+| 本提交 | 交付追加「返修1」 |
+
+### R1.1 统一入口与 auto 识别
+
+`agent-bridge watch --host` 缺省改为 `auto`；识别顺序**写死**（`detect_host()`，每条都有测试）：
+
+| 顺序 | 宿主 | 判据 | 依据 |
+|---|---|---|---|
+| 1 | codex | `CODEX_THREAD_ID` 或 `CODEX_APP_TOOLS_PIPE_PATH` | 旧 `start_bridge_watch.ps1` 就把 `-ThreadId` 缺省成 `CODEX_THREAD_ID`；旧 `codex_bridge_watch.mjs` 强制要求 `CODEX_APP_TOOLS_PIPE_PATH`，两者都是 Codex 注入给子进程的 |
+| 2 | kimi | `--session` 或 `KIMI_SESSION_ID` | 只读翻旧 `~/.agent-bridge/watchdog/bridge_watch.py`：它定位会话的唯一入口是显式 `--session session_<uuid>`（`KIMI_HOME` 只用于找本机 server 与 token），并没有宿主注入的会话 id 变量。因此不拿 `KIMI_HOME`/server 实例是否存在来猜（那会让装了 Kimi 的 Claude/Codex 机器误判），只用显式会话标识；`KIMI_SESSION_ID` 作为脚本化约定写进帮助与文档 |
+| 3 | claude | `CLAUDECODE` 或 `CLAUDE_CODE_ENTRYPOINT` | Claude Code 给每个子进程注入 `CLAUDECODE=1`，并带 `CLAUDE_CODE_ENTRYPOINT`；任一即可 |
+| — | 无 | 都没有 | 退出 2，提示显式 `--host claude|codex|kimi` |
+
+- 优先级固定 codex → kimi → claude；同时存在多组变量时取前者（测试覆盖）。
+- JSON 输出新增 `requested_host` / `auto_detected`，人读行打印**解析后**的 `host=`。
+- `watch_tasks(host="auto")`：服务端能判断时沿用第 6 节行为（claude 返回后台命令，codex/kimi 分离启动 + pid/收据）；判断不了时**不硬猜**，返回 `run_in_background.command`（`--host auto`）+ `resolved_host: null` + 原因说明，让调用方在宿主里执行同一条命令，由宿主环境自行识别。判断依据：host 拉起的 stdio MCP server 是宿主子进程，会继承 `CODEX_*`/`CLAUDECODE`，可视为可靠；Kimi 没有宿主侧会话 id 变量，服务端通常无法判断，正好走返回命令这条路径。
+
+### R1.2 超时缺省
+
+`--timeout` 缺省 600 → **14400 秒（4 小时）**；`watch_tasks` 的 `timeout_sec` 缺省同步为 14400。`--help`、`agent-bridge --help`、SKILL、ORCHESTRATION 双语同步。`--interval` 仍默认 2 秒。
+
+### R1.3 旧脚本迁移（仓库内薄壳，不写仓库外）
+
+新增 `scripts/legacy-shims/`，三份薄壳都只做参数映射后 `os.execv` / `Start-Process` 转调新入口（部署由主线做）：
+
+| 薄壳 | 旧参数 → 新入口 |
+|---|---|
+| `claude_bridge_watch.py` | `--task`→`--tasks`；`--cwd`/`--timeout`/`--interval`/`--max-missing` 原样转发；`--self-check`→新入口 `--self-check`（离线自检，打印 `SELF_CHECK_OK`） |
+| `start_bridge_watch.ps1` | `-TaskId`→`--tasks`；`-TaskCwd`→`--cwd`；`-ThreadId`→`--thread`；`-TimeoutSec`→`--timeout`；`-PollIntervalMs`→`--interval`（毫秒÷1000）；保留 `Start-Process -WindowStyle Hidden -PassThru` 非阻塞语义；新增 `-DryRun` 只打印命令（测试用） |
+| `bridge_watch.py` | `--session`→`--session`；`--register t1 t2`→`--tasks t1,t2 --host kimi`；`--interval`/`--timeout` 转发；`--state` 转发；`--workdir`/`--once` 接受但为 no-op。**新入口没有常驻白名单模式**：旧「注册后常驻 watcher」改为「每个批次跑一次」，文档写明替代用法 |
+
+### R1.4 说明文档
+
+- `skills/agent-bridge/SKILL.md` 的 Return channel 改为：**统一入口一条命令** → auto 识别顺序 → **三宿主差异表**（识别依据/投递方式/需要/限制）→ **旧用法→新用法对照表** → 使用要点；标题仍是「Return channel（不占回合地等结果）」。
+- `ORCHESTRATION.md` / `.zh-CN.md` 的对应段落同步为统一入口 + 三宿主一句话 + 旧脚本薄壳行，并写明 14400 秒缺省；英文 11364 字符（预算 11500 已按裁定放宽，`tests/test_docs.py` 注释保留）。
+- `README.md`：工具表加 `watch_tasks` 一行，并各加一行入口说明（中英双语）。
+
+### R1.5 待裁裁定
+
+- **`service_tier` 不移植**：上游 `[agents.codex] config_overrides` 已能把任意 `-c` 参数传给 `codex exec`。SETUP.md 的 Codex 小节补了示例 `config_overrides = ['service_tier="fast"']`，并写明与原补丁的差异（每 Worker 配置，而非"luna 自动 fast"）。旧补丁不再进源码。
+- **ORCHESTRATION 字数预算 11500 接受**：`tests/test_docs.py` 已是 11500，当前 11364。
+
+### R1.6 门（原文）
+
+```
+$ uv run --extra dev pytest -q
+784 passed, 11 subtests passed in 68.89s (0:01:08)
+
+$ uv run --extra dev ruff check .
+All checks passed!
+
+$ uv run --extra dev mypy
+Success: no issues found in 43 source files
+```
+
+（新增 16 项：auto 识别/CLI 5 + watch_tasks auto/形状 5 + 三份薄壳映射 6。）
+
+**负控（auto 忽略 codex 环境变量）**：把 `CODEX_HOST_ENV` 临时改成 `()` 后：
+
+```
+$ uv run --extra dev pytest tests/test_watch.py::test_detect_host_fixed_order_and_signals \
+    tests/test_watch.py::test_cli_auto_codex_delivers_and_defaults_receipt -q
+FAILED ... test_detect_host_fixed_order_and_signals - Assert...
+FAILED ... test_cli_auto_codex_delivers_and_defaults_receipt
+E       assert 2 == 0
+2 failed in 0.11s
+```
+
+恢复 `CODEX_HOST_ENV` 后：
+
+```
+2 passed in 0.06s
+```
+
+**auto 冒烟**（临时 `build/smoke/auto/state.json`，无真实 home）：
+
+```
+$ $env:CLAUDECODE='1'; uv run agent-bridge watch --tasks task_auto --state ... --results-dir ...
+BRIDGE_WATCH_DONE host=claude tasks=1 completed=1 not_completed=0 persisted=1/1 elapsed_sec=0
+{"ok": true, "host": "claude", "requested_host": "auto", "auto_detected": true, ..., "exit_code": 0}
+auto-exit=0
+
+$ （清空 CLAUDECODE/CODEX_*/KIMI_SESSION_ID 后同命令）
+BRIDGE_WATCH_ERROR cannot auto-detect the host: ... Pass --host claude|codex|kimi.
+undetected-exit=2
+```
+
+**薄壳冒烟**：
+
+```
+$ uv run python scripts/legacy-shims/claude_bridge_watch.py --self-check
+SELF_CHECK_OK   （exit 0）
+
+$ uv run python scripts/legacy-shims/bridge_watch.py --session session_x
+bridge_watch.py: error: --register task_<id> [...] is required: ... no persistent watchlist ...（exit 2）
+
+$ pwsh -File scripts/legacy-shims/start_bridge_watch.ps1 -TaskId task_ab12 -TaskCwd . -ThreadId thread-1 -TimeoutSec 3600 -PollIntervalMs 2000 -DryRun
+...\agent-bridge.exe watch --tasks task_ab12 --host codex --thread thread-1 --timeout 3600 --interval 2 --cwd "..."
+```
+
+### R1.7 遗留
+
+1. Kimi 仍只能靠显式会话标识 auto；如果后续 Kimi Code 版本导出会话 id 环境变量，把它加进 `KIMI_SESSION_ENV` 即可（当前故意不猜 `KIMI_HOME`）。
+2. 三份薄壳只进仓库，未部署到仓库外；部署前 `agent-bridge` 必须已是本分支版本（PATH 上的旧版没有 `watch` 子命令，PS1 薄壳会解析到旧版而失败）。
+3. codex/kimi 真宿主回注验证仍待全机空闲后做一次。
+4. 第 5 节中 `host` 缺省、`--timeout` 缺省、工具默认值以本节为准（第 5 节是返修前快照）。
+
+**结论（实测）**：统一入口 auto 识别、14400 秒缺省、三份旧脚本薄壳、双语说明与 service_tier 裁定均已完成；全量 784 项测试、ruff、mypy 与 auto/薄壳冒烟通过，负控按预期转红后恢复，未安装、未 push、未碰 `~/.agent-bridge`。
+
+**读数（实测）**：`784 passed, 11 subtests passed`；新增 16 项测试；MCP 工具仍 15 个（`watch_tasks` 的 `host` 缺省改为 `auto`）；本轮 2 个提交（`ea41b0d` + 本交付）；ORCHESTRATION.md 11364 字符。
+
+**待裁**：Kimi 会话 id 的宿主侧环境变量（有则接入 auto）、薄壳部署位置与旧脚本退役节奏、codex/kimi 真宿主回注验证，留给主线安装时决定。
