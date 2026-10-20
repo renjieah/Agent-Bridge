@@ -4,6 +4,7 @@ import uuid
 
 import pytest
 
+from agent_bridge.dispatch_guard import DispatchConfirmation
 from agent_bridge.registry import Registry
 from agent_bridge.server import dispatch_task
 
@@ -130,7 +131,14 @@ async def test_tool_forwards_request_id_and_reports_payload_conflict(bridge_home
     registry = Registry.create(bridge_home)
     await registry.start()
     ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(lifespan_context=registry))
-    args = dict(ctx=ctx, agent="fake", message="hello", cwd=str(tmp_path), request_id=str(uuid.uuid4()))
+    args = dict(
+        ctx=ctx,
+        agent="fake",
+        message="hello",
+        cwd=str(tmp_path),
+        request_id=str(uuid.uuid4()),
+        dispatch_confirmation=DispatchConfirmation(confirm=True),
+    )
     try:
         first = await dispatch_task(**args)
         assert first["ok"] is True
