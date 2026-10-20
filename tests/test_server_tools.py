@@ -26,6 +26,7 @@ def test_tools_registered():
         "list_agents",
         "list_baselines",
         "list_sessions",
+        "request_dispatch_confirmation",
         "set_default_baseline",
         "set_preferences",
         "wait_task",

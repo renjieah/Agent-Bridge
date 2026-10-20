@@ -28,6 +28,7 @@ from agent_bridge.config import (
     write_coordinator_overlay,
 )
 from agent_bridge.diagnostics import redact_diagnostic
+from agent_bridge.dispatch_guard import POLICY, Confirm, check_dispatch, requires_confirmation
 from agent_bridge.grok_observe import observe_grok_session
 from agent_bridge.kimi_observe import observe_kimi_session
 from agent_bridge.models import (
@@ -664,6 +665,12 @@ class Registry:
             "instructions": cfg.instructions or None,
             "runtime_context": self.runtime_context,
             "dispatch_enabled": self.dispatch_enabled,
+            "deepseek_dispatch_guard": {
+                "version": 2,
+                "policy": POLICY,
+                "confirmation": "conditional_resolver+single_use_challenge",
+                "affects_running_tasks": False,
+            },
         }
 
     def set_preferences(
@@ -812,6 +819,7 @@ class Registry:
         request_id: str | None = None,
         baseline: str | None = None,
         fork_label: str | None = None,
+        confirm_dispatch: Confirm | None = None,
     ) -> dict:
         if not self.dispatch_enabled:
             raise RuntimeError(NESTED_DISPATCH_ERROR)
@@ -844,7 +852,28 @@ class Registry:
             raise ValueError("fork_label must not be empty")
         request = (agent, message, str(cwd_path.resolve()), session_id, model, effort, title, user_requested, baseline, fork_label)
         desktop_connected = await desktop_available(self.home) if agent == "dsh" and session_id is None else False
+        cfg = self.config.get(agent)
+        existing = self.sessions.get(session_id) if session_id else None
+        effective_model = model or (existing.model if existing else None) or cfg.session_meta.get("model")
+        # Confirmation happens before any task/session mutation, outside the lock.
+        confirmed = await check_dispatch(
+            agent=agent,
+            model=effective_model,
+            cwd=str(cwd_path.resolve()),
+            session_id=session_id,
+            title=title,
+            message=message,
+            confirm=confirm_dispatch,
+        )
         async with self._lock:
+            current = self.sessions.get(session_id) if session_id else None
+            current_model = model or (current.model if current else None) or cfg.session_meta.get("model")
+            # Recheck after waiting for the lock: crossing a time boundary or
+            # changing a resumed model cannot reuse unrelated confirmation.
+            if requires_confirmation(agent, current_model) and (not confirmed or current_model != effective_model):
+                raise PermissionError(
+                    "DEEPSEEK_CONFIRMATION_REQUIRED: 派发时段或模型已变化，请重新派发并完成二次确认；本次未派发。"  # noqa: RUF001
+                )
             if request_id is not None and request_id in self._requests:
                 previous_fp, task_id = self._requests[request_id]
                 if previous_fp != _request_fingerprint(request):

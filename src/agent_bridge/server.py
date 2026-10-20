@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, Elicit, MCPServer, Resolve
 from mcp_types import ToolAnnotations
 
+from agent_bridge.dispatch_guard import (
+    DispatchConfirmation,
+    confirmation_prompt,
+    requires_confirmation,
+)
 from agent_bridge.logging_setup import setup_logging
 from agent_bridge.models import DEFAULT_WAIT_SEC
 from agent_bridge.paths import ensure_home
@@ -71,6 +81,9 @@ INSTRUCTIONS = (
 
 mcp = MCPServer[Registry]("agent-bridge", instructions=INSTRUCTIONS, lifespan=lifespan)
 
+_CONFIRMATION_TTL_SEC = 300.0
+_dispatch_challenges: dict[str, tuple[float, str]] = {}
+
 
 def _registry(ctx: Context) -> Registry:
     lifespan_ctx = ctx.request_context.lifespan_context
@@ -78,6 +91,87 @@ def _registry(ctx: Context) -> Registry:
         lifespan_ctx.touch_activity()
         return lifespan_ctx
     raise RuntimeError("Agent Bridge registry is not available")
+
+
+def _effective_dispatch_model(
+    registry: Registry, agent: str, session_id: str | None, model: str | None,
+) -> str | None:
+    cfg = registry.config.get(agent)
+    if cfg is None:
+        return model
+    existing = registry.sessions.get(session_id) if session_id else None
+    return model or (existing.model if existing else None) or cfg.session_meta.get("model")
+
+
+def _dispatch_fingerprint(
+    *, agent: str, model: str | None, cwd: str, session_id: str | None,
+    title: str | None, message: str,
+) -> str:
+    payload = {
+        "agent": agent,
+        "model": model,
+        "cwd": os.path.normcase(os.path.abspath(cwd)),
+        "session_id": session_id,
+        "title": title,
+        "message": message,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _issue_dispatch_challenge(**kwargs: Any) -> str:
+    now = time.monotonic()
+    for token, (expires, _) in list(_dispatch_challenges.items()):
+        if expires <= now:
+            _dispatch_challenges.pop(token, None)
+    token = secrets.token_urlsafe(24)
+    _dispatch_challenges[token] = (now + _CONFIRMATION_TTL_SEC, _dispatch_fingerprint(**kwargs))
+    return token
+
+
+def _consume_dispatch_challenge(token: str | None, **kwargs: Any) -> bool:
+    if not token:
+        return False
+    entry = _dispatch_challenges.pop(token, None)
+    if entry is None:
+        return False
+    expires, expected = entry
+    return time.monotonic() < expires and secrets.compare_digest(
+        expected, _dispatch_fingerprint(**kwargs)
+    )
+
+
+def _resolve_dispatch_confirmation(
+    ctx: Context,
+    agent: str,
+    message: str,
+    cwd: str,
+    session_id: str | None = None,
+    model: str | None = None,
+    title: str | None = None,
+    confirmation_challenge: str | None = None,
+) -> DispatchConfirmation | Elicit[DispatchConfirmation]:
+    """Request confirmation through the negotiated tools/call protocol."""
+    registry = _registry(ctx)
+    cfg = registry.config.get(agent)
+    if cfg is None:
+        return DispatchConfirmation(confirm=True)
+    effective_model = _effective_dispatch_model(registry, agent, session_id, model)
+    if not requires_confirmation(agent, effective_model):
+        return DispatchConfirmation(confirm=True)
+    scope = dict(
+        agent=agent, model=effective_model, cwd=cwd,
+        session_id=session_id, title=title, message=message,
+    )
+    if _consume_dispatch_challenge(confirmation_challenge, **scope):
+        return DispatchConfirmation(confirm=True)
+    return Elicit(
+        confirmation_prompt(
+            model=effective_model or agent, cwd=str(cwd),
+            session_id=session_id, title=title, message=message,
+        ),
+        DispatchConfirmation,
+    )
 
 
 def _error(exc: Exception) -> dict[str, Any]:
@@ -120,6 +214,9 @@ async def dispatch_task(
     agent: str,
     message: str,
     cwd: str,
+    dispatch_confirmation: Annotated[
+        DispatchConfirmation, Resolve(_resolve_dispatch_confirmation),
+    ],
     session_id: str | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -128,9 +225,13 @@ async def dispatch_task(
     request_id: str | None = None,
     baseline: str | None = None,
     fork_label: str | None = None,
+    confirmation_challenge: str | None = None,
 ) -> dict[str, Any]:
-    """Start a worker turn. cwd is this coordinator conversation's project (absolute). model/effort are optional coordinator choices (agy: --model/--effort/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: Desktop Session Controller when connected, otherwise the ACP fallback (legacy demo spawn env + respawn on change, native --profile acp session/set_config_option); codex: exec -m / -c model_reasoning_effort, off->none). Pass session_id to continue. For new sessions, baseline omitted/null or "default" follows the saved project/worker default; "empty" starts blank; otherwise pass a baseline ID. Explicit baseline/empty cannot accompany session_id. Only DSH Desktop forks are supported; Desktop disconnection disables forks while ordinary new tasks use ACP. fork_label names a new branch for list_sessions and results; saved baseline name identifies its source point. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task in this Bridge instance while it is retained; different arguments are rejected. Normal dispatch validation still applies. Bindings are lost on restart and are not shared with other instances. Returns immediately."""
+    """Start a worker turn. cwd is this coordinator conversation's project (absolute). model/effort are optional coordinator choices (agy: --model/--effort/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: Desktop Session Controller when connected, otherwise the ACP fallback (legacy demo spawn env + respawn on change, native --profile acp session/set_config_option); codex: exec -m / -c model_reasoning_effort, off->none). Pass session_id to continue. For new sessions, baseline omitted/null or "default" follows the saved project/worker default; "empty" starts blank; otherwise pass a baseline ID. Explicit baseline/empty cannot accompany session_id. Only DSH Desktop forks are supported; Desktop disconnection disables forks while ordinary new tasks use ACP. fork_label names a new branch for list_sessions and results; saved baseline name identifies its source point. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task in this Bridge instance while it is retained; different arguments are rejected. Normal dispatch validation still applies. Bindings are lost on restart and are not shared with other instances. DeepSeek new/resumed dispatches during Beijing weekdays 08:45-12:00 and 13:45-18:00 require explicit host user confirmation; user_requested cannot bypass it. Returns after confirmation when required."""
     try:
+        async def resolved_confirmation(_prompt: str) -> bool:
+            return dispatch_confirmation.confirm is True
+
         result = await _registry(ctx).dispatch_task(
             agent=agent,
             message=message,
@@ -143,6 +244,7 @@ async def dispatch_task(
             request_id=request_id,
             baseline=baseline,
             fork_label=fork_label,
+            confirm_dispatch=resolved_confirmation,
         )
         return {"ok": True, **result}
     except Exception as exc:
@@ -179,6 +281,41 @@ async def set_default_baseline(
     """Select a persistent default for new sessions. null clears the default without deleting saved versions. Existing sessions and accepted tasks keep their history."""
     try:
         return {"ok": True, **await _registry(ctx).set_default_baseline(cwd, agent, baseline_id)}
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool()
+async def request_dispatch_confirmation(
+    ctx: Context,
+    agent: str,
+    message: str,
+    cwd: str,
+    session_id: str | None = None,
+    model: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Create a single-use, five-minute confirmation challenge for hosts that cannot forward MCP InputRequiredResult through nested tool orchestration. Show the returned prompt to the user and use the challenge only after that user explicitly confirms this exact dispatch. The challenge is bound to agent/model/cwd/session/title/message and is consumed once."""
+    try:
+        registry = _registry(ctx)
+        effective_model = _effective_dispatch_model(registry, agent, session_id, model)
+        if not requires_confirmation(agent, effective_model):
+            return {"ok": True, "required": False, "challenge": None}
+        scope = dict(
+            agent=agent, model=effective_model, cwd=cwd,
+            session_id=session_id, title=title, message=message,
+        )
+        token = _issue_dispatch_challenge(**scope)
+        return {
+            "ok": True,
+            "required": True,
+            "challenge": token,
+            "expires_in_sec": int(_CONFIRMATION_TTL_SEC),
+            "prompt": confirmation_prompt(
+                model=effective_model or agent, cwd=cwd,
+                session_id=session_id, title=title, message=message,
+            ),
+        }
     except Exception as exc:
         return _error(exc)
 
