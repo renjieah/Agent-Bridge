@@ -110,12 +110,15 @@ Close coordinators that are holding Bridge, then `agent-bridge upgrade`, then re
 | `list_baselines` | Find saved fork points and the project default |
 | `set_default_baseline` | Select or clear the default for new DSH sessions |
 | `wait_task` | Block up to `timeout_sec` (default 180) |
+| `watch_tasks` | Wait for a batch off-turn; host auto-detected (Claude/Codex/Kimi) |
 | `check_task` | Non-blocking status |
 | `get_result` | Complete final result in pages + changed files |
 | `get_transcript` | Paged session log |
 | `cancel_task` | Cancel the in-flight turn |
 | `list_sessions` | Known sessions |
 | `end_session` | Shut down a worker process |
+
+Off-turn waiting is one command: `agent-bridge watch --tasks …` — the host (Claude Code / Codex / Kimi Code) is auto-detected and the default timeout is 4 h. `watch_tasks` returns that command or a detached watcher pid; see the return-channel section of [ORCHESTRATION.md](ORCHESTRATION.md) for host differences and the old-script shims.
 
 For DSH, finish the shared investigation in one session, then call
 `create_baseline(session_id, name)` to save that point. Its returned
@@ -282,12 +285,15 @@ revivable = true
 | `list_baselines` | 查找已保存的分叉点与项目默认基线 |
 | `set_default_baseline` | 为新 DSH 会话设置或清空默认基线 |
 | `wait_task` | 最多等待 `timeout_sec`（默认 180） |
+| `watch_tasks` | 一批任务回合外等待；宿主自动识别（Claude/Codex/Kimi） |
 | `check_task` | 非阻塞状态查询 |
 | `get_result` | 分页读取完整结果 + 改过的文件 |
 | `get_transcript` | 分页会话日志 |
 | `cancel_task` | 取消进行中的回合 |
 | `list_sessions` | 已知会话 |
 | `end_session` | 关掉 worker 进程 |
+
+回合外等结果只有一条命令：`agent-bridge watch --tasks …`——宿主（Claude Code / Codex / Kimi Code）自动识别，`--timeout` 默认 4 小时。`watch_tasks` 返回这条命令或分离 watcher 的 pid；三宿主差异与旧脚本迁移见 [ORCHESTRATION.zh-CN.md](ORCHESTRATION.zh-CN.md) 的返回通道一节。
 
 使用 DSH 时，先在一个会话中完成共同排查，再调用
 `create_baseline(session_id, name)` 保存分叉点。返回的 `baseline_id` 是稳定标识，

@@ -507,6 +507,13 @@ config_overrides = [
 
 Keep secrets out of overrides: a key can only be referenced via `env_key` (command-line arguments are visible in the process list). Since Codex clears the MCP child environment, a variable named by `env_key` must also be listed in the host's `env_vars` / `[env.inherit]` like any other worker credential. Task-level `model`/`effort` are appended after overrides, so they keep priority.
 
+The old local `service_tier` patch needs no Python change any more: add `'service_tier="fast"'` to the same list and it reaches Codex as `codex exec -c service_tier="fast"`. This is per-worker configuration instead of the patch's automatic "luna means fast" rule, so set it on the entry whose model needs the fast tier:
+
+```toml
+[agents.codex]
+config_overrides = ['service_tier="fast"']
+```
+
 Default approval is `--approve-for-me` (auto review + workspace-write). `--yolo` is only used when `[agents.codex] session_meta = { yolo = true }`. Prompt is UTF-8 stdin (`-`), never an argv string.
 
 `dispatch_task.model` is a Codex slug (`gpt-5.6-sol`, …). `effort` maps `off` → `none`; `low|medium|high|max` pass through. Follow-ups reuse `exec resume <thread_id>`.

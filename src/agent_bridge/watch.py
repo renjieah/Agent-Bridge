@@ -31,8 +31,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from agent_bridge.paths import bridge_home
@@ -41,7 +43,10 @@ log = logging.getLogger(__name__)
 
 RUNNING_STATES = {"queued", "pending", "running", "starting", "in_progress"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "timeout", "error"}
-HOSTS = ("claude", "codex", "kimi")
+HOST_CHOICES = ("auto", "claude", "codex", "kimi")
+DELIVERY_HOSTS = ("claude", "codex", "kimi")
+DEFAULT_TIMEOUT_SEC = 14400.0
+DEFAULT_INTERVAL_SEC = 2.0
 EXIT_OK = 0
 EXIT_BAD_ARGS = 2
 EXIT_TERMINAL_NOT_OK = 3
@@ -50,6 +55,41 @@ MAX_MISSING_DEFAULT = 12
 MAX_INJECT_ATTEMPTS = 3
 TASK_ID_RE = re.compile(r"^task_[A-Za-z0-9]+$")
 PIPE_FRAME_LIMIT = 8 * 1024 * 1024
+
+# Environment markers each host leaves on the processes it starts. `detect_host`
+# checks them in a fixed order (codex, then kimi, then claude): a Codex host
+# that also carries unrelated Claude/Kimi variables must still resolve to codex.
+CODEX_HOST_ENV = ("CODEX_THREAD_ID", "CODEX_APP_TOOLS_PIPE_PATH")
+KIMI_SESSION_ENV = ("KIMI_SESSION_ID",)
+CLAUDE_HOST_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+
+
+def detect_host(
+    env: Mapping[str, str] | None = None,
+    *,
+    session_id: str | None = None,
+) -> str | None:
+    """Resolve the host from the environment, or None when it is undecidable.
+
+    Sources, in order:
+    - codex: Codex exports CODEX_THREAD_ID / CODEX_APP_TOOLS_PIPE_PATH to the
+      MCP servers and child processes it starts (`start_bridge_watch.ps1`
+      already defaulted -ThreadId to CODEX_THREAD_ID).
+    - kimi: the old `bridge_watch.py` locates the target conversation only via
+      an explicit `--session session_<uuid>`; there is no Kimi-supplied
+      session-id variable to read, so an explicit id (argument or
+      KIMI_SESSION_ID for scripting) is the signal.
+    - claude: Claude Code sets CLAUDECODE=1 for every child process and
+      CLAUDE_CODE_ENTRYPOINT; either is enough.
+    """
+    source = os.environ if env is None else env
+    if any(source.get(name) for name in CODEX_HOST_ENV):
+        return "codex"
+    if session_id or any(source.get(name) for name in KIMI_SESSION_ENV):
+        return "kimi"
+    if any(source.get(name) for name in CLAUDE_HOST_ENV):
+        return "claude"
+    return None
 
 
 class WatchError(RuntimeError):
@@ -610,21 +650,45 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agent-bridge watch",
         description=(
             "Wait for a batch of Bridge tasks to reach a terminal state, print one merged report, "
-            "and (for codex/kimi) deliver it into the live host conversation. The claude host needs "
-            "no delivery: this process exiting is the host's background-task notification."
+            "and (codex/kimi) deliver it into the live host conversation. The host is auto-detected "
+            "from the process environment, so the usual form is one command with no --host."
         ),
     )
-    parser.add_argument("--tasks", required=True, help="comma-separated task_<id> list")
-    parser.add_argument("--host", choices=HOSTS, default="claude")
-    parser.add_argument("--timeout", type=float, default=600.0, help="seconds to wait (default 600)")
-    parser.add_argument("--interval", type=float, default=2.0, help="poll interval seconds (default 2)")
+    parser.add_argument("--tasks", help="comma-separated task_<id> list (required unless --self-check)")
+    parser.add_argument(
+        "--host",
+        choices=HOST_CHOICES,
+        default="auto",
+        help=(
+            "auto (default): codex if CODEX_THREAD_ID/CODEX_APP_TOOLS_PIPE_PATH is set, else kimi if a "
+            "Kimi session id is given (--session/KIMI_SESSION_ID), else claude if CLAUDECODE/"
+            "CLAUDE_CODE_ENTRYPOINT is set; otherwise exit 2"
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help=f"seconds to wait before exit 4 (default {DEFAULT_TIMEOUT_SEC:g} = 4 h)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL_SEC,
+        help=f"poll interval seconds (default {DEFAULT_INTERVAL_SEC:g})",
+    )
     parser.add_argument("--receipt", help="receipt path; must be new for codex/kimi")
     parser.add_argument("--state", help="bridge state.json (default: ~/.agent-bridge/state.json)")
     parser.add_argument("--results-dir", help="bridge results dir (default: next to state.json)")
     parser.add_argument("--cwd", help="require every task to be recorded for this project folder")
     parser.add_argument("--thread", help="codex thread id (default: CODEX_THREAD_ID)")
-    parser.add_argument("--session", help="kimi session id to inject into (required for --host kimi)")
+    parser.add_argument("--session", help="kimi session id to inject into (auto-detects kimi; required for --host kimi)")
     parser.add_argument("--max-missing", type=int, default=MAX_MISSING_DEFAULT)
+    parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="run the offline watcher self-check and exit 0 (legacy shim compatibility)",
+    )
     return parser
 
 
@@ -635,9 +699,13 @@ def watch_cli(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         stream=sys.stderr,
     )
+    if args.self_check:
+        return self_check()
     receipt: Path | None = None
     receipt_payload: dict[str, Any] | None = None
     try:
+        if not args.tasks:
+            raise WatchError("--tasks task_<id>[,task_<id>…] is required (unless --self-check)")
         task_ids = parse_task_ids(args.tasks)
         if args.timeout <= 0:
             raise WatchError("--timeout must be positive")
@@ -645,17 +713,27 @@ def watch_cli(argv: list[str] | None = None) -> int:
             raise WatchError("--interval must be positive")
         if args.max_missing <= 0:
             raise WatchError("--max-missing must be positive")
-        if args.host == "kimi" and not args.session:
+        requested_host = args.host
+        host = requested_host if requested_host != "auto" else detect_host(session_id=args.session)
+        if host is None:
+            raise WatchError(
+                "cannot auto-detect the host: no CODEX_THREAD_ID/CODEX_APP_TOOLS_PIPE_PATH, no Kimi "
+                "session id (--session or KIMI_SESSION_ID), no CLAUDECODE/CLAUDE_CODE_ENTRYPOINT. "
+                "Pass --host claude|codex|kimi."
+            )
+        session_id = args.session or os.environ.get("KIMI_SESSION_ID")
+        if host == "kimi" and not session_id:
             raise WatchError("--host kimi requires --session <kimi session id>")
         state_file = Path(args.state) if args.state else bridge_home() / "state.json"
         results_dir = Path(args.results_dir) if args.results_dir else state_file.parent / "results"
         if args.receipt:
             receipt = Path(args.receipt)
-        elif args.host in {"codex", "kimi"}:
-            receipt = default_receipt_path(task_ids, host=args.host, home=state_file.parent)
+        elif host in {"codex", "kimi"}:
+            receipt = default_receipt_path(task_ids, host=host, home=state_file.parent)
         if receipt is not None:
             receipt_payload = {
-                "host": args.host,
+                "host": host,
+                "requested_host": requested_host,
                 "task_ids": task_ids,
                 "cwd": args.cwd,
                 "status": "watching",
@@ -664,7 +742,7 @@ def watch_cli(argv: list[str] | None = None) -> int:
             write_new_receipt(receipt, receipt_payload)
         outcome = run_watch(
             task_ids,
-            host=args.host,
+            host=host,
             state_file=state_file,
             results_dir=results_dir,
             timeout_sec=args.timeout,
@@ -674,7 +752,7 @@ def watch_cli(argv: list[str] | None = None) -> int:
         )
         delivery: dict[str, Any] | None = None
         exit_code = outcome.exit_code
-        if exit_code == EXIT_OK and args.host == "codex":
+        if exit_code == EXIT_OK and host == "codex":
             pipe = os.environ.get("CODEX_APP_TOOLS_PIPE_PATH")
             thread = args.thread or os.environ.get("CODEX_THREAD_ID")
             if not pipe or not thread:
@@ -691,7 +769,7 @@ def watch_cli(argv: list[str] | None = None) -> int:
                 thread_id=thread,
                 host_id=os.environ.get("CODEX_APP_TOOLS_CALLER_HOST_ID"),
             )
-        elif exit_code == EXIT_OK and args.host == "kimi":
+        elif exit_code == EXIT_OK and host == "kimi":
             server = kimi_server()
             if server is None:
                 raise DeliveryFailed("no local kimi server instance found (start Kimi Code or set KIMI_HOME)")
@@ -699,7 +777,7 @@ def watch_cli(argv: list[str] | None = None) -> int:
                 outcome.rows,
                 base_url=server[0],
                 token=server[1],
-                session_id=args.session or "",
+                session_id=session_id or "",
             )
         if receipt_payload is not None and receipt is not None:
             receipt_payload.update(
@@ -710,13 +788,46 @@ def watch_cli(argv: list[str] | None = None) -> int:
                 delivery=delivery,
             )
             save_receipt(receipt, receipt_payload)
-        print(human_summary(outcome, args.host))
-        print(json.dumps(_payload(outcome, args.host, delivery, receipt), ensure_ascii=False))
+        print(human_summary(outcome, host))
+        print(json.dumps(_payload(outcome, host, delivery, receipt, requested_host), ensure_ascii=False))
         return exit_code
     except DeliveryUnconfirmed as exc:
         return _failure(exc, receipt, receipt_payload, status="delivery_unconfirmed")
     except (DeliveryFailed, WatchError, OSError) as exc:
         return _failure(exc, receipt, receipt_payload, status="failed")
+
+
+def self_check() -> int:
+    """Offline smoke used by the legacy shims' --self-check switch."""
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "results").mkdir()
+        (root / "state.json").write_text(
+            json.dumps({"tasks": [{"task_id": "task_selfcheck", "status": "completed", "stop_reason": "end_turn"}]}),
+            encoding="utf-8",
+        )
+        outcome = run_watch(
+            ["task_selfcheck"],
+            host="claude",
+            state_file=root / "state.json",
+            results_dir=root / "results",
+            timeout_sec=5.0,
+            interval_sec=0.01,
+        )
+        assert outcome.exit_code == EXIT_OK
+        assert detect_host({}) is None
+        assert detect_host({"CODEX_THREAD_ID": "t"}) == "codex"
+        assert detect_host({"CODEX_APP_TOOLS_PIPE_PATH": "p"}) == "codex"
+        assert detect_host({"KIMI_SESSION_ID": "s"}) == "kimi"
+        assert detect_host({"CLAUDECODE": "1"}) == "claude"
+        assert detect_host({"CLAUDE_CODE_ENTRYPOINT": "cli"}) == "claude"
+        assert detect_host({"CODEX_THREAD_ID": "t", "CLAUDECODE": "1"}) == "codex"
+        assert detect_host({}, session_id="session_1") == "kimi"
+        assert parse_task_ids("task_a,task_b") == ["task_a", "task_b"]
+        assert classify("running") == (False, None)
+        assert classify("completed") == (True, EXIT_OK)
+    print("SELF_CHECK_OK")
+    return EXIT_OK
 
 
 def _failure(
@@ -755,10 +866,13 @@ def _payload(
     host: str,
     delivery: dict[str, Any] | None,
     receipt: Path | None,
+    requested_host: str = "auto",
 ) -> dict[str, Any]:
     return {
         "ok": outcome.exit_code == EXIT_OK,
         "host": host,
+        "requested_host": requested_host,
+        "auto_detected": requested_host != host,
         "tasks": outcome.rows,
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,

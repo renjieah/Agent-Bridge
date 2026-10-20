@@ -13,6 +13,19 @@ from agent_bridge.models import Task
 from agent_bridge.registry import Registry
 
 TASK_A = "task_aaaaaaaaaaaa"
+HOST_ENV_VARS = (
+    "CODEX_THREAD_ID",
+    "CODEX_APP_TOOLS_PIPE_PATH",
+    "CODEX_APP_TOOLS_CALLER_HOST_ID",
+    "KIMI_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+)
+
+
+def clear_host_env(monkeypatch) -> None:
+    for name in HOST_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
 def make_registry(tmp_path: Path) -> Registry:
@@ -30,6 +43,14 @@ def make_registry(tmp_path: Path) -> Registry:
 
 def context(registry: Registry) -> SimpleNamespace:
     return SimpleNamespace(request_context=SimpleNamespace(lifespan_context=registry))
+
+
+def spawn_recorder(seen: list[list[str]], pid: int):
+    def fake_spawn(argv, *, log_path=None):
+        seen.append(argv)
+        return pid
+
+    return fake_spawn
 
 
 @pytest.mark.asyncio
@@ -114,6 +135,79 @@ async def test_codex_without_host_env_is_rejected(tmp_path: Path, monkeypatch):
     result = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A], host="codex")
     assert result["ok"] is False
     assert "CODEX_APP_TOOLS_PIPE_PATH" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_auto_unresolved_returns_host_command(tmp_path: Path, monkeypatch):
+    registry = make_registry(tmp_path)
+    clear_host_env(monkeypatch)
+    result = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A])
+    assert result["ok"] is True
+    assert result["host"] == "auto"
+    assert result["resolved_host"] is None
+    assert result["blocking"] is False
+    assert result["pid"] is None
+    assert result["receipt"] is None
+    assert result["run_in_background"]["tool"] == "Bash"
+    assert "--host auto" in result["command"]
+    assert "cannot tell which host is calling" in result["run_in_background"]["instruction"]
+    assert any("cannot be inferred" in note for note in result["notes"])
+
+
+@pytest.mark.asyncio
+async def test_auto_resolves_claude_from_env(tmp_path: Path, monkeypatch):
+    registry = make_registry(tmp_path)
+    clear_host_env(monkeypatch)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    result = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A])
+    assert result["host"] == "claude"
+    assert result["resolved_host"] == "claude"
+    assert result["auto_detected"] is True
+    assert result["pid"] is None
+    assert "--host claude" in result["command"]
+
+
+@pytest.mark.asyncio
+async def test_auto_resolves_codex_and_spawns(tmp_path: Path, monkeypatch):
+    registry = make_registry(tmp_path)
+    clear_host_env(monkeypatch)
+    monkeypatch.setenv("CODEX_APP_TOOLS_PIPE_PATH", "\\\\.\\pipe\\fake")
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(server, "spawn_watcher", spawn_recorder(seen, 5150))
+    result = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A])
+    assert result["host"] == "codex"
+    assert result["resolved_host"] == "codex"
+    assert result["pid"] == 5150
+    assert "--host codex" in result["command"]
+    assert seen and "codex" in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_auto_resolves_kimi_from_session_id(tmp_path: Path, monkeypatch):
+    registry = make_registry(tmp_path)
+    clear_host_env(monkeypatch)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(server, "spawn_watcher", spawn_recorder(seen, 5252))
+    result = await server.watch_tasks(
+        ctx=context(registry), task_ids=[TASK_A], session_id="session_1"
+    )
+    assert result["host"] == "kimi"
+    assert result["resolved_host"] == "kimi"
+    assert result["pid"] == 5252
+    assert "--session session_1" in result["command"]
+
+
+@pytest.mark.asyncio
+async def test_auto_resolves_kimi_from_env(tmp_path: Path, monkeypatch):
+    registry = make_registry(tmp_path)
+    clear_host_env(monkeypatch)
+    monkeypatch.setenv("KIMI_SESSION_ID", "session_env")
+    monkeypatch.setattr(server, "spawn_watcher", lambda argv, *, log_path=None: 5353)
+    result = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A])
+    assert result["resolved_host"] == "kimi"
+    assert result["pid"] == 5353
+    assert "--session session_env" in result["command"]
 
 
 @pytest.mark.asyncio

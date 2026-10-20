@@ -59,29 +59,45 @@ Examples: "fix the README typo" → yourself. "Add a None check at line 120" →
 
 ## Return channel（不占回合地等结果）
 
-`wait_task` 和 `watch_tasks` 是两条通道，按"下一步是否立刻要用结果"选：
+统一入口只有一条命令，宿主自动识别：
 
-- **`wait_task` 循环**：下一步就在本回合内依赖结果（要接着改代码、跑构建、回答用户）。超时不是失败，继续调；每次 `timeout_sec` 压在宿主 MCP 工具超时之下（见上表）。
-- **`watch_tasks`**：一批任务已经派发出去，本回合不需要它们的返回值，只是要在全部结束后收到一次"回来取结果"的提醒。它**不阻塞**，立刻返回命令或 pid，把等待留给宿主后台命令，因此不占回合、也不受 `tool_timeout_sec` 限制。
+```bash
+agent-bridge watch --tasks task_a,task_b
+```
 
-`watch_tasks(task_ids, host="claude", timeout_sec=600)` 的行为：
+- `--host` 缺省 `auto`，识别顺序**写死**：有 `CODEX_THREAD_ID` 或 `CODEX_APP_TOOLS_PIPE_PATH` → codex；有 Kimi 会话标识（`--session` 或 `KIMI_SESSION_ID`；旧 `bridge_watch.py` 也只有显式 `--session` 能定位会话）→ kimi；有 `CLAUDECODE` 或 `CLAUDE_CODE_ENTRYPOINT` → claude；都没有 → 退出 2，提示显式 `--host claude|codex|kimi`。
+- `--timeout` 缺省 **14400 秒（4 小时）**，20–60 分钟的包不用再调大。
+- 一批任务**全部**到终态后才输出一次合并报告（人读一行 + JSON，每个任务带 `status` / `stop_reason` / `persisted` / `failure.prompt_may_have_been_sent` / `files_changed_total`）；只有部分终态时进程不退出，继续等。
+- 退出码：`0` 全部 completed；`3` 有非 completed 终态；`4` 超时；`2` 参数错误、任务在 `state.json` 与 `results/` 都连续找不到、或投递失败。
+- 跨实例：读全机 `state.json`；丢任务时退回 `results/task_<id>.txt`，文件出现即按完成处理（`persisted=false`，要自己复核）。
 
-- **合并语义**：一批任务**全部**到终态后才输出一次合并报告（人读一行 + JSON，每个任务带 `status` / `stop_reason` / `persisted` / `failure.prompt_may_have_been_sent` / `files_changed_total`）。只有部分终态时进程不退出，继续等。
-- **退出码**（CLI 同）：`0` 全部 completed；`3` 有非 completed 终态；`4` 超时；`2` 参数错误、任务在 state 与结果文件里都连续找不到、或投递失败。
-- **跨实例**：读全机 `state.json`，所以兄弟实例派发的任务也能等；`state.json` 被别的实例清掉时退回看 `results/task_<id>.txt`，文件出现即按完成处理（`persisted=false`，提示你自己复核）。
+**何时用哪条通道**：下一步就在本回合内依赖结果 → `wait_task` 循环；一批任务已派出、本回合不需要返回值 → `watch_tasks`（不阻塞）或上面那条命令。
 
-各宿主用法与限制：
+### 三宿主差异
 
-- **Claude Code（`host="claude"`，缺省）**：返回值里的 `run_in_background.command` 就是完整命令行（`agent-bridge watch --tasks … --host claude`）。用 Bash 的 `run_in_background=true` 跑它，不要轮询输出，也不要再开第二个。**进程退出本身就是宿主回注**——后台命令完成通知会把控制权交回你，不需要任何消息注入。限制：只能等**本会话发起**的后台命令；换会话或宿主重启后要重新发起。
-- **Codex（`host="codex"`）**：服务端分离启动 watcher，返回 `pid` 与 `receipt`。watcher 在全部终态后通过 codex-app-tools 管道调 `send_message_to_thread`（`callerSource:"codex"`）把合并通知投回本线程。需要 `CODEX_APP_TOOLS_PIPE_PATH` 与 `CODEX_THREAD_ID`（在 Codex 宿主里天然存在，缺失时工具直接报错）。限制：收据路径单次——同一批不会重复投递；连接中断/响应超时记 `delivery_unconfirmed` 且**不自动重发**；Codex 宿主重启后旧管道失效，要从新宿主环境重新发起并换新收据。
-- **Kimi Code（`host="kimi"`）**：服务端分离启动 watcher，全部终态后 POST 到本机 Kimi server 的 `/api/v1/sessions/{session_id}/prompts`，投递进 `session_id` 指定的活会话（忙时由 server 排队）。必须显式给 `session_id`（Bridge 不知道你当前的 Kimi 会话 id；从宿主上下文或会话列表里取）。限制：失败最多重试 3 次；收据单次、失败记 `failed`；`prompt_id` 由任务集合决定，server 侧会去重。
+| 宿主 | 识别依据 | 投递方式 | 需要 | 限制 |
+|---|---|---|---|---|
+| Claude Code | `CLAUDECODE` / `CLAUDE_CODE_ENTRYPOINT` | 不主动投递；进程退出即宿主后台命令完成通知 | 用宿主后台 Bash 跑这条命令 | 只能等本会话发起的后台命令；换会话/宿主重启要重新发起 |
+| Codex | `CODEX_THREAD_ID` / `CODEX_APP_TOOLS_PIPE_PATH` | codex-app-tools 管道 `send_message_to_thread`（`callerSource:"codex"`） | 在 Codex 宿主环境里启动；`CODEX_THREAD_ID` | 收据单次；`delivery_unconfirmed` 不重发；宿主重启后管道失效，要换新收据重挂 |
+| Kimi Code | `--session` 或 `KIMI_SESSION_ID` | REST POST 到 `session_id` 指定的活会话（忙时排队） | 显式 Kimi 会话 id | 最多重试 3 次；收据单次；`prompt_id` 由任务集合决定，server 侧去重 |
+
+`watch_tasks(task_ids, host="auto", timeout_sec=14400)` **不阻塞**：能识别时返回 `run_in_background.command`（claude）或 `pid` + `receipt`（codex/kimi）；服务端进程环境判断不了调用方宿主时，返回"请在宿主里运行 `agent-bridge watch --tasks …`（auto）"的命令并说明原因——服务端环境不等于调用方宿主，不硬猜。
+
+### 旧用法 → 新用法
+
+| 旧 | 新 |
+|---|---|
+| `python claude_bridge_watch.py --task task_x --cwd …` | `agent-bridge watch --tasks task_x --host claude`（等价薄壳 `scripts/legacy-shims/claude_bridge_watch.py`） |
+| `start_bridge_watch.ps1 -TaskId task_x -TaskCwd …` | `agent-bridge watch --tasks task_x --host codex`（等价薄壳 `scripts/legacy-shims/start_bridge_watch.ps1`，保留隐藏 Start-Process 非阻塞语义） |
+| `bridge_watch.py --session <sid> --register task_a task_b`（常驻白名单） | `agent-bridge watch --tasks task_a,task_b --host kimi --session <sid>`（薄壳 `scripts/legacy-shims/bridge_watch.py`；新入口没有常驻白名单，每批重跑一次） |
 
 使用要点：
 
 - 同一批任务只启动一个 watcher；重复启动会因收据路径冲突被拒绝。
 - 收到回注只是"结果可取"的信号：仍要 `get_result` 取全文，再用自己的 `git status` / `git diff` 和测试复核，不要把 worker 自述当验收。
 - `watch_tasks` 返回的 `receipt` 是排障凭据：`watching` / `sending` / `host_accepted`（Codex）/ `delivered`（Kimi）/ `delivery_unconfirmed` / `failed` / `completed`（Claude 显式给收据时）。
-- 命令行等价形式：`agent-bridge watch --tasks task_a,task_b --host claude --timeout 600 --interval 2 [--receipt 路径]`。
+- 命令行等价形式：`agent-bridge watch --tasks task_a,task_b [--host auto|claude|codex|kimi] [--timeout 14400] [--interval 2] [--receipt 路径]`。
+- 旧的 `--self-check` 仍可用：`python scripts/legacy-shims/claude_bridge_watch.py --self-check`。
 
 ACP failures retain string `error` plus optional `failure`. If `failure.prompt_may_have_been_sent` is true or evidence is missing, do not blindly replay; false is not proof of safe retry. Bridge never auto-retries prompts. See SETUP.md for diagnostic fields.
 

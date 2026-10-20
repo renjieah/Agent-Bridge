@@ -79,16 +79,11 @@ Claude 的 `quota.status` 只汇总通用的 `5h` / `weekly` 额度。派发前�
 
 ## 返回通道（不占回合地等结果）
 
-`wait_task` 在回合内轮询，`watch_tasks` 把等待挪到回合外。
+统一入口一条命令：`agent-bridge watch --tasks id[,id…]`。`--host` 缺省 `auto`，按固定顺序识别：Codex（`CODEX_THREAD_ID`/`CODEX_APP_TOOLS_PIPE_PATH`）→ Kimi（显式 `--session` 或 `KIMI_SESSION_ID`）→ Claude Code（`CLAUDECODE`/`CLAUDE_CODE_ENTRYPOINT`）；都识别不了退出 2。`--timeout` 缺省 14400 秒。
 
-- 下一步就在本回合内依赖结果时，用 `wait_task` 循环；超时不是失败，继续调。
-- 一批任务已派出、本回合又不需要它们的返回值时，用 `watch_tasks(task_ids, host=..., timeout_sec=...)`。它立刻返回：
-  - `claude`——把返回的 `run_in_background.command` 交给宿主后台 Bash 跑；**进程退出本身就是回注**，等待期间不占模型回合。只能等本会话发起的后台命令，换会话或宿主重启要重新发起。
-  - `codex`——服务端分离启动 watcher，返回 `pid` 与 `receipt`；全部终态后经 codex-app-tools 管道 `send_message_to_thread`（`callerSource:"codex"`）投回本线程。需要 `CODEX_APP_TOOLS_PIPE_PATH` / `CODEX_THREAD_ID`；Codex 宿主重启后旧管道失效，要从新宿主环境换新收据重新发起。
-  - `kimi`——分离 watcher，全部终态后把合并通知 POST 到 `session_id` 指定的活会话（必填），最多重试 3 次。
-- 只有整批都到终态才输出一次合并报告；退出码 `0` 全 completed、`3` 有非 completed 终态、`4` 超时、`2` 参数错误/任务在 `state.json` 与 `results/` 都找不到/投递失败。Codex 与 Kimi 的收据单次，`delivery_unconfirmed` 不自动重发；`state.json` 丢任务时退回 `results/task_<id>.txt`，并标 `persisted=false`。
-- 回注只是"结果可取"的信号：仍要 `get_result`，再用自己的 `git diff` 和测试复核。
-- 命令行等价形式：`agent-bridge watch --tasks id[,id...] --host claude|codex|kimi [--timeout 600] [--interval 2] [--receipt 路径]`。
+Claude Code：用宿主后台命令跑，进程退出即回注。Codex：经 codex-app-tools 管道投递，宿主重启后管道失效。Kimi：POST 到你给的 `session_id`（必填）。
+
+一批任务全部终态才输出一次合并报告（退出码 0/3/4/2）；收据单次，`delivery_unconfirmed` 不重发。仍要 `get_result` 并用 `git diff`/测试复核。`wait_task` 继续用于回合内等待；`watch_tasks` 返回同一条命令或分离进程 pid。旧的 `claude_bridge_watch.py`/`start_bridge_watch.ps1`/`bridge_watch.py` 映射到 `scripts/legacy-shims/`；Kimi 不再有常驻白名单，每批重跑一次。
 
 不要去操作 Worker 的图形界面。已经打开的 Grok TUI 不会跟着 ACP 回合实时刷新；用户重启 Grok Build 即可看到同一会话。会话续上是 Bridge 的事。
 

@@ -23,8 +23,11 @@ from agent_bridge.models import DEFAULT_WAIT_SEC, iso
 from agent_bridge.paths import ensure_home
 from agent_bridge.registry import RESULT_PAGE_MAX_CHARS, Registry
 from agent_bridge.watch import (
-    HOSTS,
+    DEFAULT_INTERVAL_SEC,
+    DEFAULT_TIMEOUT_SEC,
+    HOST_CHOICES,
     default_receipt_path,
+    detect_host,
     display_command,
     load_state_files,
     parse_task_ids,
@@ -344,30 +347,24 @@ async def wait_task(ctx: Context, task_id: str, timeout_sec: float = DEFAULT_WAI
 async def watch_tasks(
     ctx: Context,
     task_ids: list[str],
-    host: str = "claude",
-    timeout_sec: float = 600.0,
-    interval_sec: float = 2.0,
+    host: str = "auto",
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    interval_sec: float = DEFAULT_INTERVAL_SEC,
     receipt: str | None = None,
     session_id: str | None = None,
     thread: str | None = None,
 ) -> dict[str, Any]:
-    """Wait for a batch of tasks WITHOUT holding the turn. Returns immediately with the exact command to run in the background (host claude) or a detached watcher pid plus receipt path (host codex/kimi). One merged report is emitted only after every task is terminal — chatty per-task polling is exactly what this replaces. host claude: run the returned command with the host's background-Bash tool; its exit is the notification, so no model turn is burned while waiting. host codex: delivery uses the codex-app-tools pipe (needs CODEX_APP_TOOLS_PIPE_PATH and CODEX_THREAD_ID from inside the Codex host); host kimi: delivery POSTs into the live Kimi session named by session_id. codex/kimi receipts are single-use: the same receipt path is refused so a batch is never reported twice, and delivery_unconfirmed is never resent automatically. Use wait_task loops only when the very next step depends on the result inside this turn."""
+    """Wait for a batch of tasks WITHOUT holding the turn. Returns immediately. host defaults to auto: codex when the server process has CODEX_THREAD_ID/CODEX_APP_TOOLS_PIPE_PATH, kimi when a Kimi session id is known (session_id or KIMI_SESSION_ID), claude when CLAUDECODE/CLAUDE_CODE_ENTRYPOINT is set — resolved in that fixed order. A host claude result carries run_in_background.command: run it with the host background-Bash tool and its exit is the notification. A host codex/kimi result is a detached watcher pid plus its receipt path (codex delivers through the codex-app-tools pipe to CODEX_THREAD_ID; kimi POSTs into the live Kimi session named by session_id). Because an MCP server process may not carry the calling host's environment, watch_tasks does not guess: when auto cannot resolve, it returns the exact `agent-bridge watch --tasks …` command to run in the calling host (auto-detection there picks the right host) and explains why. One merged report is emitted only after every task is terminal; receipts are single-use and delivery_unconfirmed is never resent. Use wait_task loops only when the very next step depends on the result inside this turn."""
     try:
         registry = _registry(ctx)
         ids = parse_task_ids(task_ids)
-        if host not in HOSTS:
-            raise ValueError(f"host must be one of {', '.join(HOSTS)}")
+        if host not in HOST_CHOICES:
+            raise ValueError(f"host must be one of {', '.join(HOST_CHOICES)}")
         if timeout_sec <= 0 or interval_sec <= 0:
             raise ValueError("timeout_sec and interval_sec must be positive")
-        if host == "kimi" and not session_id:
-            raise ValueError("host=kimi needs session_id (the live Kimi Code session to inject into)")
-        if host == "codex":
-            thread = thread or os.environ.get("CODEX_THREAD_ID")
-            if not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH") or not thread:
-                raise ValueError(
-                    "host=codex needs CODEX_APP_TOOLS_PIPE_PATH and CODEX_THREAD_ID; call it from the "
-                    "Codex host that owns the target thread, or use host=claude and wait in the foreground"
-                )
+        requested_host = host
+        resolved = requested_host if requested_host != "auto" else detect_host(session_id=session_id)
+        session_id = session_id or os.environ.get("KIMI_SESSION_ID")
         known = set(registry.tasks)
         if not set(ids) <= known:
             for row in load_state_files(registry.home / "state.json"):
@@ -377,24 +374,76 @@ async def watch_tasks(
         unknown = [task_id for task_id in ids if task_id not in known]
         if unknown:
             raise ValueError(f"unknown task_id(s): {', '.join(unknown)}; dispatch the task first")
+        state_file = registry.home / "state.json"
+        results_dir = registry.home / "results"
+        if resolved is None:
+            argv = watch_argv(
+                ids,
+                host="auto",
+                timeout_sec=timeout_sec,
+                interval_sec=interval_sec,
+                state=state_file,
+                results_dir=results_dir,
+                session_id=session_id,
+            )
+            command = display_command(argv)
+            return {
+                "ok": True,
+                "host": "auto",
+                "requested_host": requested_host,
+                "resolved_host": None,
+                "blocking": False,
+                "task_ids": ids,
+                "receipt": None,
+                "pid": None,
+                "command": command,
+                "run_in_background": {
+                    "tool": "Bash",
+                    "command": command,
+                    "instruction": (
+                        "The server cannot tell which host is calling, so run this command in the calling "
+                        "host with its background command tool (Claude Code: Bash run_in_background=true). "
+                        "Auto-detection in that host picks the delivery channel; do not poll it in the "
+                        "foreground."
+                    ),
+                },
+                "notes": [
+                    "The MCP server process carries no CODEX_* marker, no Kimi session id and no "
+                    "CLAUDECODE/CLAUDE_CODE_ENTRYPOINT, so the calling host cannot be inferred server-side.",
+                ],
+            }
+        if resolved == "kimi" and not session_id:
+            raise ValueError(
+                "host=kimi needs session_id (or KIMI_SESSION_ID) naming the live Kimi Code session to inject into"
+            )
+        if resolved == "codex":
+            thread = thread or os.environ.get("CODEX_THREAD_ID")
+            if not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH") or not thread:
+                raise ValueError(
+                    "host=codex needs CODEX_APP_TOOLS_PIPE_PATH and CODEX_THREAD_ID; call it from the "
+                    "Codex host that owns the target thread, or use host=claude and wait in the foreground"
+                )
         receipt_path = Path(receipt) if receipt else None
-        if receipt_path is None and host in {"codex", "kimi"}:
-            receipt_path = default_receipt_path(ids, host=host, home=registry.home)
+        if receipt_path is None and resolved in {"codex", "kimi"}:
+            receipt_path = default_receipt_path(ids, host=resolved, home=registry.home)
         argv = watch_argv(
             ids,
-            host=host,
+            host=resolved,
             timeout_sec=timeout_sec,
             interval_sec=interval_sec,
             receipt=receipt_path,
-            state=registry.home / "state.json",
-            results_dir=registry.home / "results",
+            state=state_file,
+            results_dir=results_dir,
             session_id=session_id,
             thread=thread,
         )
         command = display_command(argv)
         base: dict[str, Any] = {
             "ok": True,
-            "host": host,
+            "host": resolved,
+            "requested_host": requested_host,
+            "resolved_host": resolved,
+            "auto_detected": requested_host != resolved,
             "blocking": False,
             "task_ids": ids,
             "receipt": str(receipt_path) if receipt_path else None,
@@ -408,7 +457,7 @@ async def watch_tasks(
                 "2": "bad arguments, lost task, or delivery failure",
             },
         }
-        if host == "claude":
+        if resolved == "claude":
             return {
                 **base,
                 "pid": None,
@@ -441,7 +490,7 @@ async def watch_tasks(
                     "delivery_unconfirmed/failed and a new watcher with a new receipt path must be started "
                     "from the restarted host."
                 )
-                if host == "codex"
+                if resolved == "codex"
                 else "Kimi REST delivery retries at most 3 times and records failed in the receipt.",
             ],
         }

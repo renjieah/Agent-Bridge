@@ -40,8 +40,8 @@ Usage:
   agent-bridge --version       print the installed version
   agent-bridge upgrade         one-command update (close coordinators first)
   agent-bridge install-skill   copy the coordinator skill into host skill dirs
-  agent-bridge watch --tasks task_a,task_b [--host claude|codex|kimi]
-                               wait for tasks off-turn; one merged report on exit
+  agent-bridge watch --tasks task_a,task_b [--host auto|claude|codex|kimi]
+                               wait for tasks off-turn; true host auto-detected
   agent-bridge help            this text
 
 Install:
@@ -56,12 +56,15 @@ Update:
   agent-bridge upgrade
 
 Return channel (off-turn waiting):
-  agent-bridge watch --tasks task_abc,task_def --host claude --timeout 600
-  Runs as a host background command: its exit is the notification on Claude Code.
-  --host codex delivers through the codex-app-tools pipe, --host kimi through the
-  local Kimi server; both need a fresh --receipt path to prevent double delivery.
-  Exit codes: 0 every task completed, 3 a terminal task is not completed,
-  4 timeout, 2 bad arguments / lost tasks / delivery failure.
+  agent-bridge watch --tasks task_abc,task_def
+  The host is auto-detected in a fixed order: Codex (CODEX_THREAD_ID /
+  CODEX_APP_TOOLS_PIPE_PATH), Kimi (a Kimi session id: --session or
+  KIMI_SESSION_ID), Claude Code (CLAUDECODE / CLAUDE_CODE_ENTRYPOINT). Pass
+  --host only when auto-detection cannot decide. Default --timeout is 14400 s.
+  The command exiting is the notification on Claude Code; Codex and Kimi hosts
+  get the merged report delivered into the live conversation. Receipts are
+  single-use. Exit codes: 0 every task completed, 3 a terminal task is not
+  completed, 4 timeout, 2 bad arguments / lost tasks / delivery failure.
 """
 
 

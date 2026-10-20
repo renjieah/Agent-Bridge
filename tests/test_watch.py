@@ -16,6 +16,19 @@ from agent_bridge import watch
 
 TASK_A = "task_aaaaaaaaaaaa"
 TASK_B = "task_bbbbbbbbbbbb"
+HOST_ENV_VARS = (
+    "CODEX_THREAD_ID",
+    "CODEX_APP_TOOLS_PIPE_PATH",
+    "CODEX_APP_TOOLS_CALLER_HOST_ID",
+    "KIMI_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+)
+
+
+def clear_host_env(monkeypatch) -> None:
+    for name in HOST_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
 def write_state(tmp_path: Path, tasks: list[dict]) -> Path:
@@ -130,6 +143,77 @@ def test_parse_task_ids_rejects_garbage():
         watch.parse_task_ids("")
 
 
+def test_defaults_are_auto_host_and_four_hours():
+    args = watch.build_parser().parse_args(["--tasks", TASK_A])
+    assert args.host == "auto"
+    assert args.timeout == 14400
+    assert args.interval == 2
+
+
+def test_detect_host_fixed_order_and_signals():
+    assert watch.detect_host({}) is None
+    assert watch.detect_host({"CODEX_THREAD_ID": "thread-1"}) == "codex"
+    assert watch.detect_host({"CODEX_APP_TOOLS_PIPE_PATH": "\\\\.\\pipe\\x"}) == "codex"
+    assert watch.detect_host({"KIMI_SESSION_ID": "session_1"}) == "kimi"
+    assert watch.detect_host({}, session_id="session_1") == "kimi"
+    assert watch.detect_host({"CLAUDECODE": "1"}) == "claude"
+    assert watch.detect_host({"CLAUDE_CODE_ENTRYPOINT": "cli"}) == "claude"
+    # Fixed order: codex beats kimi beats claude.
+    assert watch.detect_host({"CODEX_THREAD_ID": "t", "KIMI_SESSION_ID": "s", "CLAUDECODE": "1"}) == "codex"
+    assert watch.detect_host({"KIMI_SESSION_ID": "s", "CLAUDECODE": "1"}) == "kimi"
+
+
+def test_cli_auto_detects_claude(tmp_path: Path, monkeypatch, capsys):
+    clear_host_env(monkeypatch)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    write_state(tmp_path, [{"task_id": TASK_A, "status": "completed"}])
+    code = watch.watch_cli(
+        ["--tasks", TASK_A, "--state", str(tmp_path / "state.json"),
+         "--results-dir", str(results_dir(tmp_path)), "--timeout", "2", "--interval", "0.01"]
+    )
+    assert code == watch.EXIT_OK
+    payload = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert payload["host"] == "claude"
+    assert payload["requested_host"] == "auto"
+    assert payload["auto_detected"] is True
+
+
+def test_cli_auto_codex_delivers_and_defaults_receipt(tmp_path: Path, monkeypatch, capsys):
+    clear_host_env(monkeypatch)
+    monkeypatch.setenv("CODEX_APP_TOOLS_PIPE_PATH", "\\\\.\\pipe\\fake")
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+
+    def fake_pipe(pipe_path, method, params, timeout_sec=15.0):
+        if method == "tools/list":
+            return {"tools": [{"name": "send_message_to_thread", "namespace": "app-tools"}]}
+        return {"success": True}
+
+    monkeypatch.setattr(watch, "pipe_request", fake_pipe)
+    write_state(tmp_path, [{"task_id": TASK_A, "status": "completed"}])
+    code = watch.watch_cli(
+        ["--tasks", TASK_A, "--state", str(tmp_path / "state.json"),
+         "--results-dir", str(results_dir(tmp_path)), "--timeout", "2", "--interval", "0.01"]
+    )
+    assert code == watch.EXIT_OK
+    payload = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert payload["host"] == "codex"
+    assert payload["delivery"]["status"] == "host_accepted"
+    assert payload["receipt"].startswith(str(tmp_path / "watch"))
+
+
+def test_cli_auto_undetectable_exits_2(tmp_path: Path, monkeypatch, capsys):
+    clear_host_env(monkeypatch)
+    write_state(tmp_path, [{"task_id": TASK_A, "status": "completed"}])
+    code = watch.watch_cli(
+        ["--tasks", TASK_A, "--state", str(tmp_path / "state.json"),
+         "--results-dir", str(results_dir(tmp_path)), "--timeout", "2", "--interval", "0.01"]
+    )
+    assert code == watch.EXIT_BAD_ARGS
+    out = capsys.readouterr().out
+    assert "cannot auto-detect the host" in out
+    assert "--host claude|codex|kimi" in out
+
+
 def test_cli_prints_one_human_line_and_json(tmp_path: Path, capsys):
     write_state(tmp_path, [{"task_id": TASK_A, "status": "completed", "files_changed_total": 1}])
     code = watch.watch_cli(
@@ -148,7 +232,7 @@ def test_cli_prints_one_human_line_and_json(tmp_path: Path, capsys):
 def test_cli_timeout_exit_code(tmp_path: Path, capsys):
     write_state(tmp_path, [{"task_id": TASK_A, "status": "running"}])
     code = watch.watch_cli(
-        ["--tasks", TASK_A, "--state", str(tmp_path / "state.json"),
+        ["--tasks", TASK_A, "--host", "claude", "--state", str(tmp_path / "state.json"),
          "--results-dir", str(results_dir(tmp_path)), "--timeout", "0.15", "--interval", "0.02"]
     )
     assert code == watch.EXIT_TIMEOUT
@@ -159,7 +243,7 @@ def test_cli_receipt_is_single_use(tmp_path: Path, capsys):
     write_state(tmp_path, [{"task_id": TASK_A, "status": "completed"}])
     receipt = tmp_path / "receipt.json"
     argv = [
-        "--tasks", TASK_A, "--state", str(tmp_path / "state.json"),
+        "--tasks", TASK_A, "--host", "claude", "--state", str(tmp_path / "state.json"),
         "--results-dir", str(results_dir(tmp_path)), "--receipt", str(receipt),
         "--timeout", "2", "--interval", "0.01",
     ]
