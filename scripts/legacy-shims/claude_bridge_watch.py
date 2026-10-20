@@ -10,7 +10,8 @@ this file only maps arguments.
 from __future__ import annotations
 
 import argparse
-import os
+import shutil
+import subprocess
 import sys
 
 
@@ -47,8 +48,19 @@ def build_argv(argv: list[str]) -> list[str]:
     return forward
 
 
+def _entry() -> list[str]:
+    """Prefer the installed `agent-bridge` command; the caller's Python may not have agent_bridge."""
+    exe = shutil.which("agent-bridge")
+    if exe:
+        return [exe]
+    return [sys.executable, "-m", "agent_bridge"]
+
+
 def main() -> None:
-    os.execv(sys.executable, [sys.executable, "-m", "agent_bridge", "watch", *build_argv(sys.argv[1:])])
+    # subprocess + sys.exit (not os.execv): on Windows execv does not keep the
+    # exit code for the parent, and the 0/3/4/2 codes are the whole contract.
+    completed = subprocess.run([*_entry(), "watch", *build_argv(sys.argv[1:])])
+    sys.exit(completed.returncode)
 
 
 if __name__ == "__main__":
