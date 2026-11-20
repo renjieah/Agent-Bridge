@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.diagnostics import redact_diagnostic
+from agent_bridge.models import CodexSpeed
 from agent_bridge.processes import resolve_command
 
 log = logging.getLogger(__name__)
@@ -22,6 +24,7 @@ REQUIRED_EXEC_FLAGS = (
 )
 AUTH_STORE_OVERRIDE = 'cli_auth_credentials_store="auto"'
 THREAD_SOURCE = "subagent"
+CODEX_SPEED_TIERS = {"standard": "default", "fast": "priority", "ultrafast": "ultrafast"}
 _HELP_TIMEOUT_SEC = 15.0
 _capability_cache: dict[tuple[str, int, int], str | None] = {}
 
@@ -32,6 +35,49 @@ def default_codex_home(env: Mapping[str, str] | None = None) -> Path:
     if raw:
         return Path(raw)
     return Path.home() / ".codex"
+
+
+def load_user_config(env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """Read `$CODEX_HOME/config.toml` fresh for one dispatch.
+
+    The Desktop app (and tools such as cc-switch) own this file; workers follow
+    it so the provider, model and credentials stay identical to Desktop without
+    a second copy. None means "not usable" and the caller keeps the legacy
+    `--ignore-user-config` isolation.
+    """
+    path = default_codex_home(env) / "config.toml"
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        log.warning("codex user config %s unreadable (%s); workers fall back to --ignore-user-config", path, exc)
+        return None
+
+
+def _toml_key(name: str) -> str:
+    if name and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in name):
+        return name
+    return json.dumps(name)
+
+
+def user_config_isolation(user_config: Mapping[str, Any]) -> list[str]:
+    """Overrides that keep a worker from inheriting Desktop-only side effects.
+
+    Every MCP server and plugin listed in the shared config is switched off
+    (the `agent_bridge` server would otherwise spawn a nested Bridge inside the
+    worker), and the Desktop turn-end `notify` hook is cleared. Everything else
+    -- model provider, model, credentials, sandbox -- is inherited as is.
+    """
+    overrides = ["notify=[]"]
+    for table, suffix in (("mcp_servers", "enabled=false"), ("plugins", "enabled=false")):
+        entries = user_config.get(table)
+        if not isinstance(entries, Mapping):
+            continue
+        for name in sorted(entries):
+            if isinstance(entries[name], Mapping):
+                overrides.append(f"{table}.{_toml_key(str(name))}.{suffix}")
+    return overrides
 
 
 def local_app_data(env: Mapping[str, str] | None = None) -> Path:
@@ -213,6 +259,28 @@ def yolo_requested(session_meta: Mapping[str, Any] | None) -> bool:
     return value is True or value == "true" or value == 1
 
 
+def _is_service_tier_override(assignment: str) -> bool:
+    key, separator, _ = assignment.partition("=")
+    return bool(separator) and key.strip() == "service_tier"
+
+
+def _without_service_tier_overrides(command: list[str]) -> list[str]:
+    retained = command[:1]
+    args = iter(command[1:])
+    for argument in args:
+        option, inline, value = argument.partition("=")
+        if option not in {"-c", "--config"}:
+            retained.append(argument)
+            continue
+        assignment = value if inline else next(args, None)
+        if assignment is not None and _is_service_tier_override(assignment):
+            continue
+        retained.append(argument)
+        if not inline and assignment is not None:
+            retained.append(assignment)
+    return retained
+
+
 def build_codex_exec_argv(
     command: list[str],
     *,
@@ -222,15 +290,22 @@ def build_codex_exec_argv(
     resume_id: str | None = None,
     yolo: bool = False,
     config_overrides: Sequence[str] = (),
+    user_config: Mapping[str, Any] | None = None,
+    speed: CodexSpeed | None = None,
 ) -> list[str]:
-    cmd = [
-        *command,
-        "exec",
-        "--json",
-        "--ignore-user-config",
-        "-c",
-        AUTH_STORE_OVERRIDE,
-    ]
+    # With a readable shared config the worker loads it (same provider/model/
+    # credentials as Desktop) minus the side effects in user_config_isolation();
+    # without one it keeps the legacy fully isolated start.
+    if speed is not None:
+        command = _without_service_tier_overrides(command)
+        config_overrides = tuple(item for item in config_overrides if not _is_service_tier_override(item))
+    cmd = [*command, "exec", "--json"]
+    if user_config is None:
+        cmd.append("--ignore-user-config")
+    cmd += ["-c", AUTH_STORE_OVERRIDE]
+    if user_config is not None:
+        for item in user_config_isolation(user_config):
+            cmd += ["-c", item]
     if yolo:
         cmd.append("--yolo")
     else:
@@ -250,6 +325,8 @@ def build_codex_exec_argv(
     mapped = codex_effort(effort)
     if mapped:
         cmd += ["-c", f'model_reasoning_effort="{mapped}"']
+    if speed is not None:
+        cmd += ["-c", f'service_tier="{CODEX_SPEED_TIERS[speed]}"']
     if resume_id:
         cmd += ["resume", resume_id]
     cmd.append("-")

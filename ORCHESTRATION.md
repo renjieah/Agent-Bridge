@@ -58,7 +58,7 @@ In `auto`/`eager`, tell the user after the fact. In `manual`, their explicit req
    - Claude Code: advertised slugs (`sonnet` / `opus` / `haiku` / full ids) + the same five tokens (`off`→`default`, `max`→`xhigh`). Unknown slug fails; missing/unmappable effort is a warning. Mode forced to `bypassPermissions`. Revive via `session/resume`.
    - Cursor: exact IDs from `cursor-agent --list-models`. Bridge pins the launch and maps the ID onto advertised model/parameter options. The same `session_id` can switch models. `observed_*` are confirmed values, not a live sampler.
    - DSH: `provider/model` + `off|low|high|max`; unknown model fails, unmappable effort warns. Native `--profile acp` switches live via `session/set_config_option`; the demo respawns.
-   - Codex CLI: advertised slugs + `off|low|medium|high|max` (`off`→`none`). Default `--approve-for-me`; prompt on stdin. Revive via `exec resume`. Startup failures before JSONL are returned in `get_result.error`.
+   - Codex CLI: advertised slugs + `off|low|medium|high|max` (`off`→`none`). `speed` accepts `standard|fast|ultrafast` for one task and defaults to Fast. Follow-ups keep the native session and send the chosen tier through Codex App Server. `get_result.speed` is the requested tier; Ultrafast depends on model and account access. Startup and turn failures are returned in `get_result.error`.
    - Devin CLI: advertised ids (`devin models list`; level is in the id, e.g. `swe-1-7-medium`). Unknown id fails; `effort` warns and is ignored. Mode forced to `bypass`. Revive via `session/load` (replays into `get_transcript`; `get_result` stays clean).
    - ZCode: `provider\model` or a unique bare id. Thought: `off`→`low`, `medium`→`high`. Unknown or ambiguous model fails; unmappable effort warns. Mode `yolo`. Revive via `session/resume`.
    - MiniMax Code: `provider/model` or `provider/model#variant`. `thinkingEffort` (`off`→`default`). Unknown model fails; unmappable effort warns. Permission `bypassPermissions`. Revive via `session/resume`.
@@ -75,11 +75,9 @@ In `auto`/`eager`, tell the user after the fact. In `manual`, their explicit req
 
 ## Return channel (not holding the turn)
 
-One command: `agent-bridge watch --tasks id[,id...]`. `--host` defaults to `auto`: codex (`CODEX_THREAD_ID`/`CODEX_APP_TOOLS_PIPE_PATH`), else kimi (a Kimi session id via `--session`/`KIMI_SESSION_ID`), else claude (`CLAUDECODE`/`CLAUDE_CODE_ENTRYPOINT`); undecidable exits 2. Default `--timeout` is 14400 s.
+`dispatch_task` registers the watcher by default. For a merged batch use `auto_watch=false` on every dispatch, then call `watch_tasks` once. Run the returned `agent-bridge watch` command only for `needs_host_action`. Repair a failed watch using the same task ID.
 
-Claude Code: run it as a background command; its exit is the notification. Codex: delivery goes through the codex-app-tools pipe, which a host restart invalidates. Kimi: it POSTs into the `session_id` you pass (required).
-
-One merged report only when every task is terminal (exit 0/3/4/2); receipts are single-use and `delivery_unconfirmed` is never resent. Still call `get_result` and verify with your own diff. `wait_task` stays for waits inside the turn; `watch_tasks` returns the same command or a detached pid. Old `claude_bridge_watch.py`/`start_bridge_watch.ps1`/`bridge_watch.py` map to `scripts/legacy-shims/`; Kimi has no persistent watchlist, so re-run per batch.
+The watcher detects Codex, Kimi, or Claude and defaults to 4 hours. Codex receives via its host pipe, Kimi via the coordinator's session ID, and Claude via background command completion. It reports after every task is terminal, including failed or cancelled tasks. Treat `delivery_unconfirmed` as uncertain and verify the recipient before any recovery. Call `get_result` and verify the work. Use `wait_task` when this turn depends on the result. See [SETUP.md](SETUP.md) for host setup.
 
 Do not drive worker GUIs or CLIs. Session resume is Bridge's job.
 

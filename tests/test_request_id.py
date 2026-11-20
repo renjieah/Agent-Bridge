@@ -137,6 +137,7 @@ async def test_tool_forwards_request_id_and_reports_payload_conflict(bridge_home
         message="hello",
         cwd=str(tmp_path),
         request_id=str(uuid.uuid4()),
+        auto_watch=False,
         dispatch_confirmation=DispatchConfirmation(confirm=True),
     )
     try:

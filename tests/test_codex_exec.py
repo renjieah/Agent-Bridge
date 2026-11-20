@@ -5,10 +5,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent_bridge.adapters.codex import CodexAdapter
+from agent_bridge.codex_app_server import CodexResumeTurn
 from agent_bridge.codex_exec import (
     CodexTurnState,
     _codex_exe_name,
@@ -122,6 +124,58 @@ def test_build_argv_empty_overrides_unchanged():
         config_overrides=[],
     )
     assert with_empty == base
+
+
+@pytest.mark.parametrize(("speed", "tier"), [("standard", "default"), ("fast", "priority"), ("ultrafast", "ultrafast")])
+def test_task_speed_replaces_launcher_and_overlay_tiers(speed, tier):
+    args = build_codex_exec_argv(
+        ["codex.exe", "-c", 'service_tier="priority"', "--config=notify=[]"],
+        cwd="/work",
+        speed=speed,
+        config_overrides=['service_tier="ultrafast"', 'model_provider="fixture"'],
+    )
+    assert [arg for arg in args if arg.startswith("service_tier=")] == [f'service_tier="{tier}"']
+    assert "--config=notify=[]" in args
+    assert 'model_provider="fixture"' in args
+
+
+async def test_resume_sends_speed_for_one_turn_on_the_saved_thread():
+    class Input:
+        def __init__(self):
+            self.messages = []
+            self.closed = False
+
+        def write(self, payload):
+            self.messages.append(json.loads(payload))
+
+        async def drain(self):
+            return
+
+        def close(self):
+            self.closed = True
+
+    stdout = asyncio.StreamReader()
+    messages = [
+        {"id": 0, "result": {}},
+        {"id": 1, "result": {"thread": {"id": "saved-thread"}}},
+        {"method": "item/completed", "params": {
+            "turnId": "turn-1", "item": {"type": "agentMessage", "text": "answer"},
+        }},
+        {"id": 2, "result": {"turn": {"id": "turn-1"}}},
+        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}},
+    ]
+    stdout.feed_data("".join(json.dumps(message) + "\n" for message in messages).encode())
+    stdout.feed_eof()
+    stdin = Input()
+    resume = CodexResumeTurn(SimpleNamespace(stdin=stdin, stdout=stdout))
+    events = [event async for event in resume.run(
+        native_id="saved-thread", cwd="/work", prompt="next", model=None, effort=None, speed="ultrafast",
+    )]
+    assert stdin.messages[2]["params"]["threadId"] == "saved-thread"
+    assert stdin.messages[3]["params"]["serviceTierForTurn"] == "ultrafast"
+    assert "serviceTier" not in stdin.messages[3]["params"]
+    assert [event["type"] for event in events] == ["thread.started", "item.completed", "turn.completed"]
+    assert stdin.closed
 
 
 def test_adapter_config_overrides_reach_argv(tmp_path: Path, monkeypatch):

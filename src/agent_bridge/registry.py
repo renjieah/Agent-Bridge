@@ -34,6 +34,7 @@ from agent_bridge.kimi_observe import observe_kimi_session
 from agent_bridge.models import (
     DEFAULT_WAIT_SEC,
     TERMINAL_STATUSES,
+    CodexSpeed,
     FilesChangedState,
     ProcState,
     Session,
@@ -665,6 +666,12 @@ class Registry:
             "instructions": cfg.instructions or None,
             "runtime_context": self.runtime_context,
             "dispatch_enabled": self.dispatch_enabled,
+            "auto_watch": {
+                "default": True,
+                "opt_out": "dispatch_task(auto_watch=false), then watch_tasks once for the batch",
+                "hosts": ["codex", "kimi", "claude"],
+                "host_action": "Claude or missing host context returns needs_host_action, not started",
+            },
             "deepseek_dispatch_guard": {
                 "version": 2,
                 "policy": POLICY,
@@ -820,6 +827,7 @@ class Registry:
         baseline: str | None = None,
         fork_label: str | None = None,
         confirm_dispatch: Confirm | None = None,
+        speed: CodexSpeed | None = None,
     ) -> dict:
         if not self.dispatch_enabled:
             raise RuntimeError(NESTED_DISPATCH_ERROR)
@@ -843,6 +851,12 @@ class Registry:
             raise ValueError(f"cwd is not a directory: {cwd_path}")
         effort = normalize_effort(effort)
         self.config.get(agent)
+        if speed is not None:
+            if agent != "codex":
+                raise ValueError("speed can only be specified for the codex worker")
+            if speed not in {"standard", "fast", "ultrafast"}:
+                raise ValueError("speed must be standard, fast, or ultrafast")
+        task_speed = (speed or "fast") if agent == "codex" else None
         # Compare supplied arguments, not selections inherited from a mutable session.
         if session_id and baseline not in (None, "default"):
             raise ValueError("baseline cannot be selected when continuing session_id")
@@ -850,7 +864,12 @@ class Registry:
             raise ValueError("fork_label can only be supplied when creating a new session")
         if fork_label is not None and not fork_label.strip():
             raise ValueError("fork_label must not be empty")
-        request = (agent, message, str(cwd_path.resolve()), session_id, model, effort, title, user_requested, baseline, fork_label)
+        request: tuple[object, ...] = (
+            agent, message, str(cwd_path.resolve()), session_id, model, effort, title, user_requested, baseline, fork_label,
+        )
+        # Preserve the fingerprint of requests that omit speed.
+        if speed is not None:
+            request += (speed,)
         desktop_connected = await desktop_available(self.home) if agent == "dsh" and session_id is None else False
         cfg = self.config.get(agent)
         existing = self.sessions.get(session_id) if session_id else None
@@ -886,6 +905,7 @@ class Registry:
                     "backend": (self.sessions[task.session_id].backend or "acp") if task.agent == "dsh" else None,
                     "model": task.model,
                     "effort": task.effort,
+                    **({"speed": task.speed} if task.speed is not None else {}),
                     "baseline_id": task.baseline_id,
                     "fork_label": task.fork_label,
                     "request_id": request_id,
@@ -957,6 +977,7 @@ class Registry:
                 fork_label=session.fork_label,
                 model=model or session.model,
                 effort=effort or session.effort,
+                speed=task_speed,
                 status=TaskStatus.queued,
             )
             self._stamp_owner(task)
@@ -991,6 +1012,7 @@ class Registry:
             "backend": (session.backend or "acp") if agent == "dsh" else None,
             "model": session.model,
             "effort": session.effort,
+            **({"speed": task.speed} if task.speed is not None else {}),
             "persisted": persisted,
             "baseline_id": session.baseline_id,
             "fork_label": session.fork_label,
@@ -1525,6 +1547,7 @@ class Registry:
             "files_outside_cwd_total": task.files_outside_cwd_total,
             "model": task.model,
             "effort": task.effort,
+            **({"speed": task.speed} if task.speed is not None else {}),
             "observed_model": task.observed_model,
             "observed_effort": task.observed_effort,
             "baseline_id": task.baseline_id,

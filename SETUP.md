@@ -586,6 +586,17 @@ Install the [Desktop connector](https://github.com/renjieah/agent-bridge-dsh-des
 
 `dsh --profile acp` remains the ordinary-task fallback. Bridge prefers it when the installed dsh package ships `@deepseek-ai/dsh-acp-app`; older releases use `@deepseek-ai/dsh-acp-demo` (see the install note above). Auth and providers come from `$DSH_HOME` — Bridge pins no vendor.
 
+If your native ACP build supports `session/resume`, you can release its process after an idle interval and keep the session context. Set these keys in `[agents.dsh]` in your local overlay:
+
+```toml
+[agents.dsh]
+command = ["dsh", "--profile", "acp"]
+revivable = true
+idle_unload_sec = 30
+```
+
+On Windows, if the official launcher is a `.cmd` file that Bridge cannot execute directly, set `command` to `["cmd.exe", "/d", "/c", "call", 'C:\path\to\dsh.cmd', "--profile", "acp"]`. An explicit native profile takes precedence over the legacy demo. Keep idle unloading disabled for the legacy demo if its session history is needed. Desktop-backed turns already release their Bridge connection when they finish.
+
 - **Model/effort**: Desktop accepts an explicit `provider/model` and reasoning effort through `session.selectModel`. The ACP fallback keeps its existing `session/set_config_option` behavior.
 - **Resume**: Desktop sessions retain their native Session ID in Bridge state. A later turn reads a fresh connector handoff after Desktop restarts and `session.prompt` restores the cold Agent. An interrupted in-flight turn is not replayed automatically.
 - **Baselines/fork**: `create_baseline(session_id, name)` saves an immutable `baseline_id` from a completed Desktop session. A later `dispatch_task` with `baseline="default"`/an ID (or an omitted baseline, which follows the saved project default) calls the official `session.fork` Remote. `baseline="empty"` starts a blank session. A saved ACP baseline cannot be reused on Desktop; create a new Desktop baseline.

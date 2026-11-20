@@ -67,7 +67,9 @@ async def test_claude_shape_returns_background_command(tmp_path: Path, monkeypat
     assert result["host"] == "claude"
     assert result["task_ids"] == [TASK_A]
     assert result["pid"] is None
-    assert result["receipt"] is None
+    assert result["status"] == "needs_host_action"
+    assert Path(result["receipt"]).parent == tmp_path / "watch"
+    assert "--receipt" in result["command"]
     assert result["run_in_background"]["tool"] == "Bash"
     assert "watch --tasks " + TASK_A in result["run_in_background"]["command"]
     assert result["run_in_background"]["command"] == result["command"]
@@ -128,13 +130,16 @@ async def test_kimi_without_session_is_rejected(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_codex_without_host_env_is_rejected(tmp_path: Path, monkeypatch):
+async def test_codex_without_host_env_requests_host_action(tmp_path: Path, monkeypatch):
     registry = make_registry(tmp_path)
     monkeypatch.delenv("CODEX_APP_TOOLS_PIPE_PATH", raising=False)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     result = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A], host="codex")
-    assert result["ok"] is False
-    assert "CODEX_APP_TOOLS_PIPE_PATH" in result["error"]
+    assert result["ok"] is True
+    assert result["status"] == "needs_host_action"
+    assert result["pid"] is None
+    assert "--host codex" in result["command"]
+    assert "--receipt" in result["run_in_background"]["command"]
 
 
 @pytest.mark.asyncio
@@ -147,11 +152,26 @@ async def test_auto_unresolved_returns_host_command(tmp_path: Path, monkeypatch)
     assert result["resolved_host"] is None
     assert result["blocking"] is False
     assert result["pid"] is None
-    assert result["receipt"] is None
+    assert result["status"] == "needs_host_action"
+    assert Path(result["receipt"]).parent == tmp_path / "watch"
     assert result["run_in_background"]["tool"] == "Bash"
     assert "--host auto" in result["command"]
-    assert "cannot tell which host is calling" in result["run_in_background"]["instruction"]
-    assert any("cannot be inferred" in note for note in result["notes"])
+    assert "Not started" in result["run_in_background"]["instruction"]
+    assert "--receipt" in result["command"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_codex_task_reuses_watcher(tmp_path: Path, monkeypatch):
+    registry = make_registry(tmp_path)
+    monkeypatch.setenv("CODEX_APP_TOOLS_PIPE_PATH", "\\\\.\\pipe\\fake")
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(server, "spawn_watcher", spawn_recorder(seen, 5150))
+    first = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A], host="codex")
+    second = await server.watch_tasks(ctx=context(registry), task_ids=[TASK_A], host="codex")
+    assert first["status"] == "started"
+    assert second == {**first, "reused": True}
+    assert len(seen) == 1
 
 
 @pytest.mark.asyncio

@@ -19,14 +19,13 @@ from agent_bridge.dispatch_guard import (
     requires_confirmation,
 )
 from agent_bridge.logging_setup import setup_logging
-from agent_bridge.models import DEFAULT_WAIT_SEC, iso
+from agent_bridge.models import DEFAULT_WAIT_SEC, CodexSpeed, iso
 from agent_bridge.paths import ensure_home
 from agent_bridge.registry import RESULT_PAGE_MAX_CHARS, Registry
 from agent_bridge.watch import (
     DEFAULT_INTERVAL_SEC,
     DEFAULT_TIMEOUT_SEC,
     HOST_CHOICES,
-    default_receipt_path,
     detect_host,
     display_command,
     load_state_files,
@@ -34,6 +33,7 @@ from agent_bridge.watch import (
     spawn_watcher,
     watch_argv,
 )
+from agent_bridge.watch_registration import register_watch
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True,
@@ -68,6 +68,12 @@ INSTRUCTIONS = (
     "timeout is not failure; call it again. Verify results with get_result plus "
     "your own git diff — do not trust a worker's self-report. An empty Kimi "
     "result with non-empty warnings is a failed turn, not a no-op.\n"
+    "dispatch_task defaults to auto_watch=true. Inspect its watch result: started means a "
+    "watcher process was launched, needs_host_action means run run_in_background.command "
+    "in the calling host, and failed means repair notification without redispatching the worker. "
+    "Do not call watch_tasks again for an already registered task. For one merged batch, "
+    "dispatch each task with auto_watch=false then call watch_tasks once. notify_session_id "
+    "is the Kimi COORDINATOR session, distinct from the worker session_id.\n"
     "Call list_agents first. Read coordinator.mode, coordinator.instructions, "
     "coordinator.runtime_context, and coordinator.dispatch_enabled. User "
     "preferences in instructions override default worker routing. Each "
@@ -239,9 +245,22 @@ async def dispatch_task(
     baseline: str | None = None,
     fork_label: str | None = None,
     confirmation_challenge: str | None = None,
+    auto_watch: bool = True,
+    notify_host: str = "auto",
+    notify_session_id: str | None = None,
+    notify_thread: str | None = None,
+    speed: CodexSpeed | None = None,
 ) -> dict[str, Any]:
-    """Start a worker turn. cwd is this coordinator conversation's project (absolute). model/effort are optional coordinator choices (agy: --model/--effort/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: Desktop Session Controller when connected, otherwise the ACP fallback (legacy demo spawn env + respawn on change, native --profile acp session/set_config_option); codex: exec -m / -c model_reasoning_effort, off->none). Pass session_id to continue. For new sessions, baseline omitted/null or "default" follows the saved project/worker default; "empty" starts blank; otherwise pass a baseline ID. Explicit baseline/empty cannot accompany session_id. Only DSH Desktop forks are supported; Desktop disconnection disables forks while ordinary new tasks use ACP. fork_label names a new branch for list_sessions and results; saved baseline name identifies its source point. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task in this Bridge instance while it is retained; different arguments are rejected. Normal dispatch validation still applies. Bindings are lost on restart and are not shared with other instances. DeepSeek new/resumed dispatches during Beijing weekdays 08:45-12:00 and 13:45-18:00 require explicit host user confirmation; user_requested cannot bypass it. Returns after confirmation when required."""
+    """Start a worker turn and register its return channel (auto_watch defaults true). Inspect watch.status: started is a launched process, needs_host_action requires running the returned official background command, failed requires watch repair without redispatching. For a merged batch, use auto_watch=false then watch_tasks once. notify_host selects the coordinator client; notify_session_id is the Kimi receiving coordinator, NOT worker session_id; notify_thread selects the Codex recipient. Explicit recipients override ambient host detection. Existing task/recipient watches are reused. cwd is this coordinator conversation's project (absolute). model/effort are optional coordinator choices (agy: --model/--effort/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: Desktop Session Controller when connected, otherwise the ACP fallback (legacy demo spawn env + respawn on change, native --profile acp session/set_config_option); codex: exec -m / -c model_reasoning_effort, off->none). For Codex only, speed is standard, fast, or ultrafast for this task, including a follow-up; omitted uses fast. Ultrafast requires model and account support. Pass session_id to continue. For new sessions, baseline omitted/null or "default" follows the saved project/worker default; "empty" starts blank; otherwise pass a baseline ID. Explicit baseline/empty cannot accompany session_id. Only DSH Desktop forks are supported; Desktop disconnection disables forks while ordinary new tasks use ACP. fork_label names a new branch for list_sessions and results; saved baseline name identifies its source point. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task in this Bridge instance while it is retained; different arguments are rejected. Normal dispatch validation still applies. Bindings are lost on restart and are not shared with other instances. DeepSeek new/resumed dispatches during Beijing weekdays 08:45-12:00 and 13:45-18:00 require explicit host user confirmation; user_requested cannot bypass it. Returns after confirmation when required."""
     try:
+        if notify_host not in HOST_CHOICES:
+            raise ValueError(f"notify_host must be one of {', '.join(HOST_CHOICES)}")
+        if notify_session_id and notify_thread:
+            raise ValueError("choose one notification recipient: notify_session_id or notify_thread")
+        if notify_session_id and notify_host not in {"auto", "kimi"}:
+            raise ValueError("notify_session_id is a Kimi coordinator session; use notify_host=kimi")
+        if notify_thread and notify_host not in {"auto", "codex"}:
+            raise ValueError("notify_thread is a Codex coordinator thread; use notify_host=codex")
         async def resolved_confirmation(_prompt: str) -> bool:
             return dispatch_confirmation.confirm is True
 
@@ -252,6 +271,7 @@ async def dispatch_task(
             session_id=session_id,
             model=model,
             effort=effort,
+            speed=speed,
             title=title,
             user_requested=user_requested,
             request_id=request_id,
@@ -259,9 +279,26 @@ async def dispatch_task(
             fork_label=fork_label,
             confirm_dispatch=resolved_confirmation,
         )
-        return {"ok": True, **result}
     except Exception as exc:
         return _error(exc)
+    # The worker is already dispatched. Watch errors must never look like a
+    # failed dispatch: doing so encourages an unsafe duplicate worker retry.
+    watch: dict[str, Any] = {"ok": True, "status": "disabled"}
+    if auto_watch:
+        host = notify_host
+        if host == "auto" and (notify_session_id or notify_thread):
+            host = "kimi" if notify_session_id else "codex"
+        watch = await watch_tasks(
+            ctx, [result["task_id"]], host=host,
+            session_id=notify_session_id, thread=notify_thread,
+        )
+        if not watch.get("ok"):
+            watch.setdefault("status", "failed")
+            watch["next_action"] = (
+                "The worker was dispatched. Repair watch_tasks for this task_id; "
+                "do not dispatch the worker again."
+            )
+    return {"ok": True, **result, "watch": watch}
 
 
 @mcp.tool()
@@ -354,7 +391,7 @@ async def watch_tasks(
     session_id: str | None = None,
     thread: str | None = None,
 ) -> dict[str, Any]:
-    """Wait for a batch of tasks WITHOUT holding the turn. Returns immediately. host defaults to auto: codex when the server process has CODEX_THREAD_ID/CODEX_APP_TOOLS_PIPE_PATH, kimi when a Kimi session id is known (session_id or KIMI_SESSION_ID), claude when CLAUDECODE/CLAUDE_CODE_ENTRYPOINT is set — resolved in that fixed order. A host claude result carries run_in_background.command: run it with the host background-Bash tool and its exit is the notification. A host codex/kimi result is a detached watcher pid plus its receipt path (codex delivers through the codex-app-tools pipe to CODEX_THREAD_ID; kimi POSTs into the live Kimi session named by session_id). Because an MCP server process may not carry the calling host's environment, watch_tasks does not guess: when auto cannot resolve, it returns the exact `agent-bridge watch --tasks …` command to run in the calling host (auto-detection there picks the right host) and explains why. One merged report is emitted only after every task is terminal; receipts are single-use and delivery_unconfirmed is never resent. Use wait_task loops only when the very next step depends on the result inside this turn."""
+    """Register the official return channel without holding the turn. dispatch_task already does this by default; call manually for batches dispatched with auto_watch=false, old servers, or targeted repair. Existing task/recipient registrations are reused across retries and server restarts; overlapping batches spawn only uncovered tasks and return watchers. A new registration gets a fresh receipt. status=started means process launched, not delivered. Claude or missing host context returns needs_host_action: run run_in_background.command once in the calling host (hidden on Windows). Explicit host/session_id/thread select the receiver; session_id is the Kimi coordinator, never a worker session. Otherwise environment detection is Codex then Kimi then Claude. Unknown hosts need a supported channel or synchronous wait_task. Terminal success AND failure notify; get_result and acceptance still required. Ambiguous launch/delivery is never replayed automatically. An explicit receipt does not bypass an existing registration."""
     try:
         registry = _registry(ctx)
         ids = parse_task_ids(task_ids)
@@ -363,7 +400,11 @@ async def watch_tasks(
         if timeout_sec <= 0 or interval_sec <= 0:
             raise ValueError("timeout_sec and interval_sec must be positive")
         requested_host = host
-        resolved = requested_host if requested_host != "auto" else detect_host(session_id=session_id)
+        if session_id and thread:
+            raise ValueError("choose one notification recipient: session_id or thread")
+        resolved = requested_host if requested_host != "auto" else (
+            "kimi" if session_id else "codex" if thread else detect_host()
+        )
         session_id = session_id or os.environ.get("KIMI_SESSION_ID")
         known = set(registry.tasks)
         if not set(ids) <= known:
@@ -374,126 +415,66 @@ async def watch_tasks(
         unknown = [task_id for task_id in ids if task_id not in known]
         if unknown:
             raise ValueError(f"unknown task_id(s): {', '.join(unknown)}; dispatch the task first")
-        state_file = registry.home / "state.json"
-        results_dir = registry.home / "results"
-        if resolved is None:
-            argv = watch_argv(
-                ids,
-                host="auto",
-                timeout_sec=timeout_sec,
-                interval_sec=interval_sec,
-                state=state_file,
-                results_dir=results_dir,
-                session_id=session_id,
-            )
-            command = display_command(argv)
-            return {
-                "ok": True,
-                "host": "auto",
-                "requested_host": requested_host,
-                "resolved_host": None,
-                "blocking": False,
-                "task_ids": ids,
-                "receipt": None,
-                "pid": None,
-                "command": command,
-                "run_in_background": {
-                    "tool": "Bash",
-                    "command": command,
-                    "instruction": (
-                        "The server cannot tell which host is calling, so run this command in the calling "
-                        "host with its background command tool (Claude Code: Bash run_in_background=true). "
-                        "Auto-detection in that host picks the delivery channel; do not poll it in the "
-                        "foreground."
-                    ),
-                },
-                "notes": [
-                    "The MCP server process carries no CODEX_* marker, no Kimi session id and no "
-                    "CLAUDECODE/CLAUDE_CODE_ENTRYPOINT, so the calling host cannot be inferred server-side.",
-                ],
-            }
         if resolved == "kimi" and not session_id:
             raise ValueError(
                 "host=kimi needs session_id (or KIMI_SESSION_ID) naming the live Kimi Code session to inject into"
             )
-        if resolved == "codex":
-            thread = thread or os.environ.get("CODEX_THREAD_ID")
-            if not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH") or not thread:
-                raise ValueError(
-                    "host=codex needs CODEX_APP_TOOLS_PIPE_PATH and CODEX_THREAD_ID; call it from the "
-                    "Codex host that owns the target thread, or use host=claude and wait in the foreground"
-                )
-        receipt_path = Path(receipt) if receipt else None
-        if receipt_path is None and resolved in {"codex", "kimi"}:
-            receipt_path = default_receipt_path(ids, host=resolved, home=registry.home)
-        argv = watch_argv(
-            ids,
-            host=resolved,
-            timeout_sec=timeout_sec,
-            interval_sec=interval_sec,
-            receipt=receipt_path,
-            state=state_file,
-            results_dir=results_dir,
-            session_id=session_id,
-            thread=thread,
+        thread = (thread or os.environ.get("CODEX_THREAD_ID")) if resolved == "codex" else None
+        needs_host = resolved in {None, "claude"} or (
+            resolved == "codex" and (not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH") or not thread)
         )
-        command = display_command(argv)
-        base: dict[str, Any] = {
-            "ok": True,
-            "host": resolved,
-            "requested_host": requested_host,
-            "resolved_host": resolved,
-            "auto_detected": requested_host != resolved,
-            "blocking": False,
-            "task_ids": ids,
-            "receipt": str(receipt_path) if receipt_path else None,
-            "command": command,
-            "timeout_sec": timeout_sec,
-            "interval_sec": interval_sec,
-            "exit_codes": {
-                "0": "every task completed",
-                "3": "a terminal task is not completed",
-                "4": "timeout",
-                "2": "bad arguments, lost task, or delivery failure",
-            },
-        }
-        if resolved == "claude":
+        # Never use the worker's session_id or globally pin a coordinator session.
+        recipient = (
+            session_id if resolved == "kimi" else thread if resolved == "codex" else None
+        ) or f"server:{os.getpid()}:{registry._owner_create_time}"
+
+        def start(remaining: list[str], receipt_path: Path) -> dict[str, Any]:
+            argv = watch_argv(
+                remaining, host=resolved or "auto", timeout_sec=timeout_sec,
+                interval_sec=interval_sec, receipt=receipt_path,
+                state=registry.home / "state.json", results_dir=registry.home / "results",
+                session_id=session_id if resolved in {None, "kimi"} else None, thread=thread,
+            )
+            command = display_command(argv)
+            base: dict[str, Any] = {
+                "ok": True, "host": resolved or "auto", "requested_host": requested_host,
+                "resolved_host": resolved, "auto_detected": requested_host != resolved,
+                "blocking": False, "task_ids": remaining, "receipt": str(receipt_path),
+                "command": command, "timeout_sec": timeout_sec, "interval_sec": interval_sec,
+                "exit_codes": {"0": "every task completed", "3": "a terminal task is not completed",
+                               "4": "timeout", "2": "bad arguments, lost task, or delivery failure"},
+            }
+            if needs_host:
+                return {
+                    **base, "status": "needs_host_action", "pid": None,
+                    "run_in_background": {
+                        "tool": "Bash", "command": command,
+                        "instruction": (
+                            "Not started. Run this official command once in the calling host's background "
+                            "command tool (Claude: Bash run_in_background=true; Windows: hidden window). "
+                            "The server lacks the host delivery context, or Claude needs its own background "
+                            "completion notification. Do not poll or start a second watcher."
+                        ),
+                    },
+                    "notes": ["Host auto-detection supports Codex, Kimi and Claude only; unknown clients "
+                              "must supply a supported return channel or use synchronous wait_task."],
+                }
+            pid = spawn_watcher(argv, log_path=registry.home / "logs" / "watch.log")
             return {
-                **base,
-                "pid": None,
-                "run_in_background": {
-                    "tool": "Bash",
-                    "command": command,
-                    "instruction": (
-                        "Run this with the host's background command tool (Claude Code: Bash with "
-                        "run_in_background=true; do not poll its output). The command exiting is the "
-                        "return notification; do not also wait for it in the foreground, and do not start "
-                        "a second watcher for the same batch."
-                    ),
-                },
+                **base, "status": "started", "pid": pid, "started_at": iso(), "delivery": "detached",
                 "notes": [
-                    "Claude Code can only wait on background commands started by this session: a new "
-                    "session or a host restart needs a new watch_tasks call.",
+                    "Process launched; the receipt records watching and then actual delivery. "
+                    "A PID is not proof of delivery. Do not start another watcher.",
+                    "A Codex host restart can invalidate the pipe. Inspect failed/delivery_unconfirmed "
+                    "receipts before recovery; delivery_unconfirmed must never be automatically resent."
+                    if resolved == "codex" else "Kimi delivery uses the named coordinator session only.",
                 ],
             }
-        pid = spawn_watcher(argv, log_path=registry.home / "logs" / "watch.log")
-        return {
-            **base,
-            "pid": pid,
-            "started_at": iso(),
-            "delivery": "detached",
-            "notes": [
-                "The watcher is already running detached; pid and receipt identify it. Do not wait on it "
-                "in the foreground.",
-                (
-                    "A Codex host restart invalidates the app-tools pipe: the receipt stops at "
-                    "delivery_unconfirmed/failed and a new watcher with a new receipt path must be started "
-                    "from the restarted host."
-                )
-                if resolved == "codex"
-                else "Kimi REST delivery retries at most 3 times and records failed in the receipt.",
-            ],
-        }
+
+        return register_watch(
+            registry.home, host=resolved or "auto", recipient=recipient,
+            task_ids=ids, receipt=Path(receipt) if receipt else None, start=start,
+        )
     except Exception as exc:
         return _error(exc)
 

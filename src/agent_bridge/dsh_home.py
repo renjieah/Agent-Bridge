@@ -361,11 +361,13 @@ def discovered_dsh_acp_commands() -> list[list[str]]:
 
 
 def resolve_dsh_command(command: list[str], fallbacks: list[list[str]] | None = None) -> list[str]:
+    # An explicit native profile must not be replaced by the legacy ACP demo.
+    discovered = [] if command_has_native_acp(command) else discovered_dsh_acp_commands()
     try:
         resolved = resolve_command(
             command,
             fallbacks,
-            extra=discovered_dsh_acp_commands(),
+            extra=discovered,
             validate=dsh_command_problem,
         )
     except FileNotFoundError as exc:

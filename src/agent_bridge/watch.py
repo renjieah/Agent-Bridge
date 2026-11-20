@@ -166,7 +166,19 @@ def load_state_files(state_file: str | Path) -> list[dict]:
     tasks = state.get("tasks")
     if not isinstance(tasks, list):
         return []
-    return [task for task in tasks if isinstance(task, dict)]
+    # Dispatch titles live on Session, not Task. Join the same snapshot rather
+    # than guessing a title from the (potentially long) task prompt.
+    sessions = state.get("sessions")
+    titles = {
+        session.get("session_id"): session.get("title")
+        for session in (sessions if isinstance(sessions, list) else [])
+        if isinstance(session, dict) and isinstance(session.get("session_id"), str)
+    }
+    return [
+        {**task, "title": titles.get(task.get("session_id"))}
+        for task in tasks
+        if isinstance(task, dict)
+    ]
 
 
 def find_task_rows(tasks: list[dict], task_id: str) -> list[dict]:
@@ -197,8 +209,10 @@ def task_row(
     total = (task or {}).get("files_changed_total")
     return {
         "task_id": task_id,
+        "title": (task or {}).get("title"),
         "status": (task or {}).get("status") if task else "unknown",
         "stop_reason": (task or {}).get("stop_reason") if task else None,
+        "error": (task or {}).get("error"),
         "persisted": persisted,
         "failure": {"prompt_may_have_been_sent": prompt_may_have_been_sent} if failure else None,
         "files_changed_total": int(total) if isinstance(total, int) else 0,
@@ -333,15 +347,48 @@ def human_summary(outcome: WatchOutcome, host: str) -> str:
 
 
 def notification_text(host: str, rows: list[dict[str, Any]]) -> str:
-    summary = json.dumps(rows, ensure_ascii=False, indent=2)
     if host == "codex":
+        def one_line(value: Any) -> str:
+            return " ".join(value.split()) if isinstance(value, str) else ""
+
+        def label(row: dict[str, Any]) -> str:
+            title = one_line(row.get("title")) or row["task_id"]
+            status = row.get("status") or ""
+            if row.get("via") == "result_file":
+                state = "已有结果文件，状态待核实"
+            else:
+                state = {
+                    "completed": "执行完成，待验收",
+                    "failed": "执行失败",
+                    "cancelled": "已取消",
+                    "timeout": "已超时",
+                    "error": "执行出错",
+                }.get(status, f"状态待核实（{one_line(status) or 'unknown'}）")
+            return f"{title}｜{state}"
+
+        heading = label(rows[0]) if rows else "无任务状态"
+        if len(rows) > 1:
+            heading += f"；共 {len(rows)} 项（逐项状态见下）"
+        lines = [f"[Agent Bridge → Codex] {heading}", ""]
+        for row in rows:
+            lines.append(f"- {label(row)}")
+            lines.append(f"  任务 ID：{row['task_id']}")
+            reason = one_line(row.get("stop_reason"))
+            if reason:
+                lines.append(f"  结束原因：{reason}")
+            error = one_line(row.get("error"))
+            if error:
+                lines.append(f"  错误：{error}")
+            failure = row.get("failure")
+            if isinstance(failure, dict) and failure.get("prompt_may_have_been_sent") is True:
+                lines.append("  提示：任务指令可能已发送给 worker，请核实后再重试。")
         return (
-            "[Agent Bridge → Codex 完成通知]\n"
-            + summary
-            + "\n这是本地任务完成状态通知。请读取 get_result 并按用户已授权的工作范围核对验收，"
+            "\n".join(lines)
+            + "\n\n请读取 get_result 并按用户已授权的工作范围核对验收，"
             "记录本包解锁的依赖，继续可独立推进的后续工作。不要把 worker 自报当作验收，"
             "不要重复处理已接收结果或为同一活动任务重复启动 watcher。"
         )
+    summary = json.dumps(rows, ensure_ascii=False, indent=2)
     return (
         f"[agent-bridge watchdog] 以下 worker 任务已到终态（合并通知，共 {len(rows)} 个）：\n\n"
         + summary
@@ -423,7 +470,6 @@ def deliver_codex(
         raise DeliveryFailed("host has no send_message_to_thread tool")
     params = {
         "callerSource": "codex",
-        "hostId": host_id,
         "namespace": tool.get("namespace"),
         "tool": tool.get("name"),
         "arguments": {
@@ -434,6 +480,9 @@ def deliver_codex(
         "callId": f"bridge-watch-{hashlib.sha1(str([r['task_id'] for r in rows]).encode()).hexdigest()[:16]}",
         "turnId": f"mcp-turn-{hashlib.sha1(str(time.time()).encode()).hexdigest()[:16]}",
     }
+    # Codex accepts an omitted optional hostId, but rejects JSON null.
+    if host_id is not None:
+        params["hostId"] = host_id
     try:
         response = pipe_request(pipe_path, "tools/call", params, timeout_sec)
     except Exception as exc:
@@ -731,15 +780,21 @@ def watch_cli(argv: list[str] | None = None) -> int:
         elif host in {"codex", "kimi"}:
             receipt = default_receipt_path(task_ids, host=host, home=state_file.parent)
         if receipt is not None:
-            receipt_payload = {
+            initial_receipt = {
                 "host": host,
                 "requested_host": requested_host,
                 "task_ids": task_ids,
                 "cwd": args.cwd,
                 "status": "watching",
                 "started_at": _iso_now(),
+                "pid": os.getpid(),
+                "thread": (args.thread or os.environ.get("CODEX_THREAD_ID")) if host == "codex" else None,
+                "session_id": session_id if host == "kimi" else None,
             }
-            write_new_receipt(receipt, receipt_payload)
+            write_new_receipt(receipt, initial_receipt)
+            # A duplicate invocation must not overwrite another watcher's receipt
+            # with its own failure (including a completed delivery receipt).
+            receipt_payload = initial_receipt
         outcome = run_watch(
             task_ids,
             host=host,
@@ -752,7 +807,10 @@ def watch_cli(argv: list[str] | None = None) -> int:
         )
         delivery: dict[str, Any] | None = None
         exit_code = outcome.exit_code
-        if exit_code == EXIT_OK and host == "codex":
+        # Notify every completed batch, including failed/cancelled worker turns.
+        # Delivery success must not replace the batch's original exit status.
+        batch_terminal = exit_code in {EXIT_OK, EXIT_TERMINAL_NOT_OK}
+        if batch_terminal and host == "codex":
             pipe = os.environ.get("CODEX_APP_TOOLS_PIPE_PATH")
             thread = args.thread or os.environ.get("CODEX_THREAD_ID")
             if not pipe or not thread:
@@ -769,7 +827,7 @@ def watch_cli(argv: list[str] | None = None) -> int:
                 thread_id=thread,
                 host_id=os.environ.get("CODEX_APP_TOOLS_CALLER_HOST_ID"),
             )
-        elif exit_code == EXIT_OK and host == "kimi":
+        elif batch_terminal and host == "kimi":
             server = kimi_server()
             if server is None:
                 raise DeliveryFailed("no local kimi server instance found (start Kimi Code or set KIMI_HOME)")

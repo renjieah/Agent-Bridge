@@ -101,6 +101,8 @@ Close coordinators that are holding Bridge, then `agent-bridge upgrade`, then re
 
 ### Tools
 
+The [local dashboard](dashboard/README.md) shows dispatch history, active tasks, results, and notification receipts. Its DeepSeek progress review sends a snapshot through Bridge after any required confirmation.
+
 | Tool | Role |
 | --- | --- |
 | `list_agents` | Probe workers, report remaining quota, proxy/env + coordinator policy |
@@ -118,7 +120,9 @@ Close coordinators that are holding Bridge, then `agent-bridge upgrade`, then re
 | `list_sessions` | Known sessions |
 | `end_session` | Shut down a worker process |
 
-Off-turn waiting is one command: `agent-bridge watch --tasks …` — the host (Claude Code / Codex / Kimi Code) is auto-detected and the default timeout is 4 h. `watch_tasks` returns that command or a detached watcher pid; see the return-channel section of [ORCHESTRATION.md](ORCHESTRATION.md) for host differences and the old-script shims.
+`dispatch_task` registers its notification by default. For one combined notification, pass `auto_watch=false` on each dispatch and call `watch_tasks` once for the batch. A watcher reports both successful and unsuccessful terminal tasks. See [ORCHESTRATION.md](ORCHESTRATION.md#return-channel-not-holding-the-turn) for host behavior and recovery.
+
+Codex dispatches accept `speed="standard"`, `"fast"`, or `"ultrafast"` per task. Fast is the default. A follow-up keeps the same `session_id` and chooses its own speed; the returned `speed` records the request. Ultrafast depends on model and account access.
 
 For DSH, finish the shared investigation in one session, then call
 `create_baseline(session_id, name)` to save that point. Its returned
@@ -276,6 +280,8 @@ revivable = true
 
 ### 工具
 
+[本机任务看板](dashboard/README.md)可以查看派发历史、进行中的任务、结果和回注。DeepSeek 进度检查通过 Bridge 派发当前快照，并遵守既有确认规则。
+
 | 工具 | 作用 |
 | --- | --- |
 | `list_agents` | 探测 worker，报告剩余额度、代理 / 环境 + 协调者策略 |
@@ -293,7 +299,9 @@ revivable = true
 | `list_sessions` | 已知会话 |
 | `end_session` | 关掉 worker 进程 |
 
-回合外等结果只有一条命令：`agent-bridge watch --tasks …`——宿主（Claude Code / Codex / Kimi Code）自动识别，`--timeout` 默认 4 小时。`watch_tasks` 返回这条命令或分离 watcher 的 pid；三宿主差异与旧脚本迁移见 [ORCHESTRATION.zh-CN.md](ORCHESTRATION.zh-CN.md) 的返回通道一节。
+`dispatch_task` 默认登记回注。需要合并回注时，每笔派单传 `auto_watch=false`，再给整批调用一次 `watch_tasks`。任务成功、失败或取消到达终态后都可回注，详见 [返回通道](ORCHESTRATION.zh-CN.md#返回通道不占回合地等结果)。
+
+Codex 可逐单传 `speed="standard"`、`"fast"` 或 `"ultrafast"`，省略默认 Fast。续派沿用原 `session_id`，速度只作用于这一轮，任务返回记录请求的档位。Ultrafast 取决于模型和账号权限。
 
 使用 DSH 时，先在一个会话中完成共同排查，再调用
 `create_baseline(session_id, name)` 保存分叉点。返回的 `baseline_id` 是稳定标识，

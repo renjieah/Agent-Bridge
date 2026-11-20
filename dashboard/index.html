@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Agent Bridge 看板</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="/" aria-label="Agent Bridge 首页"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Agent Bridge</a>
+      <div class="source"><span id="connection-dot" class="dot"></span><span id="updated">正在读取本机记录</span></div>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="hero">
+      <div>
+        <h1>任务看板</h1>
+        <p>本机 Bridge 的派发、运行状态和交付摘要。</p>
+      </div>
+      <div class="hero-actions">
+        <button class="button secondary" id="refresh" type="button">刷新</button>
+        <button class="button primary check" id="run-review" type="button"><span aria-hidden="true">✦</span> DeepSeek 检查进度</button>
+      </div>
+    </section>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <section class="metrics" aria-label="任务统计">
+      <article><span>进行中</span><strong id="active-count">—</strong><small id="active-breakdown">运行与排队</small></article>
+      <article><span>实际派发</span><strong id="total-count">—</strong><small>按任务 ID 去重</small></article>
+      <article><span>已完成</span><strong id="completed-count">—</strong><small>worker 已结束执行</small></article>
+      <article><span>失败 / 取消</span><strong id="failed-count">—</strong><small id="failed-breakdown">查看终态原因</small></article>
+    </section>
+    <div class="workspace">
+      <div class="main-column">
+        <section class="panel">
+          <div class="section-head">
+            <div><h2>正在进行</h2><p>显示运行、排队和状态待确认的任务。</p></div>
+            <span id="live-badge" class="section-counter">—</span>
+          </div>
+          <div id="active-list" class="active-list" aria-live="polite">
+            <p class="empty">正在读取活动任务…</p>
+          </div>
+        </section>
+        <section class="panel history">
+          <div class="section-head">
+            <div><h2>派发历史</h2><p>点开任务查看原始结果、活动和回注状态。</p></div>
+          </div>
+          <div class="filters" aria-label="筛选历史任务">
+            <label class="search"><span class="sr-only">搜索任务</span><input type="search" id="search" placeholder="搜索任务、项目或 ID" autocomplete="off"></label>
+            <label><span class="sr-only">任务状态</span><select id="status-filter" aria-label="任务状态">
+              <option value="">全部状态</option><option value="active">进行中</option>
+              <option value="completed">已完成</option><option value="failed">失败</option>
+              <option value="cancelled">取消</option><option value="unconfirmed">待确认</option>
+              <option value="unknown">历史状态缺失</option>
+            </select></label>
+            <label><span class="sr-only">Worker</span><select id="agent-filter" aria-label="Worker"><option value="">全部 Worker</option></select></label>
+            <label><span class="sr-only">项目</span><select id="project-filter" aria-label="项目"><option value="">全部项目</option></select></label>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">任务 / 摘要</th><th scope="col">Worker</th><th scope="col">状态</th><th scope="col">派发时间</th></tr></thead>
+              <tbody id="history-list"><tr><td colspan="4" class="empty">正在读取历史…</td></tr></tbody>
+            </table>
+          </div>
+          <div class="pagination">
+            <span id="page-info">—</span>
+            <div><button id="prev-page" type="button" class="button secondary compact">上一页</button>
+              <button id="next-page" type="button" class="button secondary compact">下一页</button></div>
+          </div>
+        </section>
+      </div>
+      <aside class="side-column" aria-label="进度检查与说明">
+        <section class="panel review">
+          <div class="section-head">
+            <div><p class="eyebrow">DEEPSEEK FLASH</p><h2>进度检查</h2></div>
+            <span class="review-mark" aria-hidden="true">✦</span>
+          </div>
+          <div class="review-body">
+            <div id="latest-review">
+              <p class="subtle">还没有检查报告。</p>
+            </div>
+            <button id="edit-preset" class="button secondary wide" type="button">编辑预制提示词</button>
+          </div>
+        </section>
+        <section class="panel coverage">
+          <h2>记录范围</h2>
+          <ul>
+            <li><strong>派发与状态</strong><span>Bridge 状态文件和历史日志</span></li>
+            <li><strong>近期活动与摘要</strong><span>已保存的会话转录和 worker 结果</span></li>
+            <li><strong>回注</strong><span>watcher 收据，区分宿主接收与状态未知</span></li>
+          </ul>
+          <p>较早的日志可能只保留派发和终态。</p>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <dialog id="task-dialog" class="dialog task-dialog">
+    <div class="dialog-head"><div><p class="eyebrow" id="detail-id"></p><h2 id="detail-title">任务详情</h2></div><button type="button" class="button secondary close" data-close="task-dialog" aria-label="关闭详情">关闭</button></div>
+    <div class="dialog-content" id="detail-content"></div>
+  </dialog>
+  <dialog id="preset-dialog" class="dialog">
+    <div class="dialog-head"><div><h2>预制提示词</h2><p>每次检查会自动附上此刻的 Bridge 快照。</p></div><button type="button" class="button secondary close" data-close="preset-dialog">关闭</button></div>
+    <div class="dialog-content">
+      <label for="preset">发给 DeepSeek 的指令</label>
+      <textarea id="preset" rows="11" maxlength="5000" spellcheck="false"></textarea>
+      <div class="dialog-actions"><button type="button" id="restore-preset" class="button secondary">恢复默认</button><button type="button" id="save-preset" class="button primary">保存提示词</button></div>
+    </div>
+  </dialog>
+  <dialog id="approval-dialog" class="dialog">
+    <div class="dialog-head"><div><h2>确认 DeepSeek 派发</h2><p>Bridge 要求确认本次发送的完整内容。</p></div><button type="button" class="button secondary close" data-close="approval-dialog">取消</button></div>
+    <div class="dialog-content">
+      <pre class="approval-text" id="approval-text"></pre>
+      <div class="dialog-actions"><button type="button" class="button primary" id="confirm-review">确认派发</button></div>
+    </div>
+  </dialog>
+</body>
+</html>

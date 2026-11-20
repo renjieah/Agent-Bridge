@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+CodexSpeed = Literal["standard", "fast", "ultrafast"]
 
 
 def utcnow() -> datetime:
@@ -131,6 +133,7 @@ class Task(BaseModel):
     fork_label: str | None = None
     model: str | None = None
     effort: str | None = None
+    speed: CodexSpeed | None = None
     observed_model: str | None = None
     observed_effort: str | None = None
     status: TaskStatus = TaskStatus.queued
