@@ -9,12 +9,16 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import threading
 import time
 import uuid
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
+from urllib.request import ProxyHandler, build_opener
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -134,7 +138,7 @@ class ReviewBridge:
             raise ReviewError("当前 Bridge 实例禁止派发。")
         if not any(row.get("agent") == "dsh" and row.get("available") for row in policy.get("agents", [])):
             raise ReviewError("Bridge 当前检测不到可用的 DeepSeek worker。")
-        snapshot = self.records.review_snapshot()
+        snapshot = await asyncio.to_thread(self.records.review_snapshot)
         packet = {
             "agent": "dsh", "cwd": str(self.workspace), "model": self.model, "title": TITLE,
             "message": f"{value}\n\n"
@@ -153,7 +157,8 @@ class ReviewBridge:
         return await self.dispatch(session, packet)
 
     async def dispatch(self, session, packet, challenge=None):
-        running = next((row for row in self.records.collect()
+        rows = await asyncio.to_thread(self.records.collect)
+        running = next((row for row in rows
                         if row["review"] and row["status"] in ACTIVE), None)
         if running:
             return {"state": "existing", "task_id": running["id"]}
@@ -197,9 +202,11 @@ class Handler(BaseHTTPRequestHandler):
         request = urlparse(self.path)
         path = request.path
         try:
-            if path == "/api/tasks":
+            if path == "/api/health":
+                self.json(200, {"service": "agent-bridge-dashboard"})
+            elif path == "/api/tasks":
                 query = {key: values[0] for key, values in parse_qs(request.query).items()}
-                self.json(200, self.server.records.index(query))
+                self.json(200, self.server.records.index(query, wait_for_history=query.get("history") == "wait"))
             elif path.startswith("/api/task/") and TASK_ID.fullmatch(path.rsplit("/", 1)[-1]):
                 row = self.server.records.detail(path.rsplit("/", 1)[-1])
                 self.json(200 if row else 404, row or {"error": "找不到此任务的本机记录。"})
@@ -248,6 +255,33 @@ class Handler(BaseHTTPRequestHandler):
             self.json(409, {"error": str(exc)})
 
 
+class DashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def create_server(port, open_browser):
+    try:
+        return DashboardServer(("127.0.0.1", port), Handler)
+    except OSError:
+        # Reopening the dashboard should reuse the running instance and its history cache.
+        url = f"http://127.0.0.1:{port}/"
+        try:
+            with build_opener(ProxyHandler({})).open(url + "api/health", timeout=1) as response:
+                existing = json.load(response) == {"service": "agent-bridge-dashboard"}
+        except (URLError, OSError, ValueError):
+            existing = False
+        if not existing:
+            raise
+        if open_browser:
+            webbrowser.open(url)
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8735)
@@ -255,17 +289,23 @@ def main():
     parser.add_argument("--bridge", default="agent-bridge", help="Agent Bridge executable name or path")
     parser.add_argument("--model", default=MODEL, help="DeepSeek model for the progress review")
     parser.add_argument("--workspace", type=Path, default=Path.cwd(), help="Working directory for the review task")
+    parser.add_argument("--no-open", action="store_true", help="Start the dashboard without opening the browser")
     args = parser.parse_args()
     workspace = args.workspace.expanduser().resolve()
     if not workspace.is_dir():
         parser.error("--workspace must be an existing directory")
     executable = shutil.which(str(Path(args.bridge).expanduser()))
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server = create_server(args.port, open_browser=not args.no_open)
+    if server is None:
+        return
     server.host = f"127.0.0.1:{server.server_port}"
     server.action_token = secrets.token_urlsafe(24)
     server.records = Records(args.home.expanduser().resolve())
     server.bridge = ReviewBridge(server.records, executable, args.model, workspace)
-    print(f"http://{server.host}", flush=True)
+    url = f"http://{server.host}/"
+    print(url, flush=True)
+    if not args.no_open:
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

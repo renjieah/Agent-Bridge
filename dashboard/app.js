@@ -177,10 +177,12 @@ function taskFilters() {
   });
 }
 
-async function refresh() {
+async function refresh(waitForHistory = false) {
   const version = ++requestVersion;
+  const filters = taskFilters();
+  if (waitForHistory === true) filters.set("history", "wait");
   try {
-    const data = await request("/api/tasks?" + taskFilters());
+    const data = await request("/api/tasks?" + filters);
     if (version !== requestVersion) return;
     latest = data;
     page = data.page;
@@ -191,7 +193,9 @@ async function refresh() {
     byId("completed-count").textContent = number.format(completed);
     byId("failed-count").textContent = number.format(failed + cancelled);
     byId("failed-breakdown").textContent = "失败 " + failed + " · 取消 " + cancelled;
-    byId("updated").textContent = "本机记录 · " + when(data.updated_at, timeOnly);
+    byId("updated").textContent = data.history === "loading" ? "活动任务已就绪 · 正在加载历史"
+      : data.history === "error" ? "历史暂时无法读取"
+      : "本机记录 · " + when(data.updated_at, timeOnly);
     byId("connection-dot").className = "dot ok";
     byId("page-info").textContent = number.format(data.filtered) + " 条 · 第 " + data.page + " / " + data.page_count + " 页";
     byId("prev-page").disabled = data.page <= 1;
@@ -202,6 +206,7 @@ async function refresh() {
     renderActive(data.active);
     renderHistory(data.rows);
     renderReview(data.review);
+    if (data.history === "loading" && waitForHistory !== true) refresh(true);
   } catch (error) {
     if (version !== requestVersion) return;
     byId("updated").textContent = "读取失败";

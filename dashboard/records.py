@@ -1,9 +1,13 @@
 """Read the records Agent Bridge already keeps on this machine."""
 # ruff: noqa: RUF001
 
+import fnmatch
 import json
+import logging
+import os
 import re
 import threading
+import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +16,7 @@ import psutil
 
 ACTIVE = {"queued", "running"}
 TERMINAL = {"completed", "failed", "cancelled"}
+HISTORY_CHECK_INTERVAL = 8
 TASK_ID = re.compile(r"task_[a-z0-9]+$")
 EVENT_LINE = re.compile(
     r"^(?P<at>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+).*? "
@@ -19,7 +24,8 @@ EVENT_LINE = re.compile(
     r"session_id=(?P<session>\S+) agent=(?P<agent>\S+)(?: status=(?P<status>\w+))?"
 )
 ACTIVITY_LABELS = {
-    "agent_message": "输出", "agent_message_chunk": "输出", "assistant": "输出",
+    "agent_message": "输出", "agent_message_chunk": "输出", "message_chunk": "输出", "assistant": "输出",
+    "thought_chunk": "思考", "permission": "权限",
     "tool_call": "调用工具", "tool_call_update": "工具进度", "tool": "工具",
     "plan": "计划更新", "error": "错误", "turn_end": "本轮结束",
 }
@@ -55,9 +61,7 @@ def read_json(path):
     return data if isinstance(data, dict) else {}
 
 
-def owner_alive(task):
-    pid = task.get("owner_pid")
-    created = task.get("owner_create_time")
+def owner_alive(pid, created):
     if not pid or not created:
         return False
     try:
@@ -131,51 +135,139 @@ def read_receipt(path):
 class Records:
     def __init__(self, home):
         self.home = Path(home)
-        self.lock = threading.RLock()
-        self.cache = {}
+        self.homes = (self.home, self.home / "nested")
+        self.lock = threading.Lock()
+        self.states = {}
+        self.rows = []
+        self.row_sources = ()
+        self.history_condition = threading.Condition()
+        self.history_files = {}
+        self.history = None
+        self.history_loading = False
+        self.history_failed = False
+        self.next_history_check = 0.0
 
-    def cached(self, path, read):
+    def read_state(self, path):
         try:
             stat = path.stat()
         except OSError:
-            return read(path)
+            self.states.pop(path, None)
+            return None
         version = (stat.st_mtime_ns, stat.st_size)
-        if path not in self.cache or self.cache[path][0] != version:
-            self.cache[path] = (version, read(path))
-        return self.cache[path][1]
+        cached = self.states.get(path)
+        if cached and cached[0] == version:
+            return cached[1]
+        state = read_json(path)
+        if state:
+            self.states[path] = version, state
+        return state or (cached[1] if cached else None)
 
     def collect(self):
+        rows, status = self.snapshot(wait_for_history=True)
+        if status == "error":
+            raise OSError("Dashboard history could not be read")
+        return rows
+
+    def snapshot(self, *, wait_for_history=False):
+        history, history_status = self.history_snapshot(wait=wait_for_history)
         with self.lock:
-            tasks = {}
-            encountered = set()
-            for home in (self.home, self.home / "nested"):
-                if home.is_dir():
-                    self.merge_home(home, tasks, encountered)
-            for removed in self.cache.keys() - encountered:
-                del self.cache[removed]
-            return sorted(tasks.values(), key=lambda row: (row["created_at"], row["id"]), reverse=True)
+            states = tuple(self.read_state(home / "state.json") for home in self.homes)
+            sources = (*states, history)
+            if not self.row_sources or any(a is not b for a, b in zip(sources, self.row_sources, strict=True)):
+                tasks = {}
+                for home, state in zip(self.homes, states, strict=True):
+                    logs, receipts = (history or {}).get(home, ({}, {}))
+                    self.merge_home(home, tasks, state or {}, logs, receipts)
+                self.rows = sorted(tasks.values(), key=lambda row: (row["created_at"], row["id"]), reverse=True)
+                self.row_sources = sources
+            rows = self.rows
+        owners = {}
+        visible = []
+        for row in rows:
+            owner = row.get("owner")
+            if owner is not None:
+                if owner not in owners:
+                    owners[owner] = owner_alive(*owner)
+                if not owners[owner]:
+                    row = {**row, "status": "unconfirmed"}
+            visible.append(row)
+        return visible, history_status
 
-    def merge_home(self, home, tasks, encountered):
-        def read(path, function):
-            encountered.add(path)
-            return self.cached(path, function)
+    def history_snapshot(self, *, wait):
+        with self.history_condition:
+            if not self.history_loading and time.monotonic() >= self.next_history_check:
+                self.history_loading = True
+                threading.Thread(target=self.refresh_history, name="dashboard-history", daemon=True).start()
+            if wait:
+                self.history_condition.wait_for(lambda: not self.history_loading)
+            status = "error" if self.history_failed else "loading" if self.history is None else "ready"
+            return self.history, status
 
-        state = read(home / "state.json", read_json)
+    def refresh_history(self):
+        try:
+            history = self.read_history()
+        except Exception:
+            logging.exception("Could not refresh Agent Bridge dashboard history")
+            history = None
+        finally:
+            with self.history_condition:
+                self.history_failed = history is None
+                if history is not None:
+                    self.history = history
+                self.next_history_check = time.monotonic() + HISTORY_CHECK_INTERVAL
+                self.history_loading = False
+                self.history_condition.notify_all()
+
+    def read_history(self):
+        files = {}
+        by_home = {}
+        for home in self.homes:
+            sources = (
+                (home / "logs", "bridge-*.log*", read_events),
+                (home / "watch", "*.json", read_receipt),
+                (home / "receipts", "*.json", read_receipt),
+                (home, "watch*.receipt.json", read_receipt),
+            )
+            by_home[home] = []
+            for directory, pattern, read in sources:
+                try:
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if not fnmatch.fnmatch(entry.name, pattern):
+                                continue
+                            try:
+                                stat = entry.stat()
+                            except FileNotFoundError:
+                                continue
+                            path = Path(entry.path)
+                            version = (stat.st_mtime_ns, stat.st_size)
+                            cached = self.history_files.get(path)
+                            files[path] = cached if cached and cached[0] == version else (version, read(path))
+                            by_home[home].append((read, files[path][1]))
+                except FileNotFoundError:
+                    continue
+        if self.history is not None and files == self.history_files:
+            return self.history
+        history = {}
+        for home, sources in by_home.items():
+            logs, receipts = {}, {}
+            for read, entries in sources:
+                if read is read_events:
+                    for event in entries:
+                        record = logs.setdefault(event["id"], {})
+                        old = record.get(event["event"])
+                        if not old or event["at"] >= old["at"]:
+                            record[event["event"]] = event
+                else:
+                    for task_id, receipt in entries:
+                        if receipt["at"] >= receipts.get(task_id, {}).get("at", -1):
+                            receipts[task_id] = receipt
+            history[home] = logs, receipts
+        self.history_files = files
+        return history
+
+    def merge_home(self, home, tasks, state, logs, receipts):
         sessions = {row["session_id"]: row for row in state.get("sessions", []) if "session_id" in row}
-        receipts = {}
-        logs = {}
-        for path in (home / "logs").glob("bridge-*.log*"):
-            for event in read(path, read_events):
-                record = logs.setdefault(event["id"], {})
-                old = record.get(event["event"])
-                if not old or event["at"] >= old["at"]:
-                    record[event["event"]] = event
-        for directory, pattern in ((home / "watch", "*.json"), (home / "receipts", "*.json"),
-                                   (home, "watch*.receipt.json")):
-            for path in directory.glob(pattern):
-                for task_id, receipt in read(path, read_receipt):
-                    if receipt["at"] >= receipts.get(task_id, {}).get("at", -1):
-                        receipts[task_id] = receipt
         saved = {row["task_id"]: row for row in state.get("tasks", []) if "task_id" in row}
         for task_id in saved.keys() | logs.keys() | receipts.keys():
             if not TASK_ID.fullmatch(task_id):
@@ -192,8 +284,6 @@ class Records:
             if raw_status not in TERMINAL:
                 raw_status = finished.get("status") or receipt.get("task_status") or raw_status or "unknown"
             status = raw_status
-            if raw_status in ACTIVE and not owner_alive(data):
-                status = "unconfirmed"
             created = stamp(data.get("created_at")) or dispatched.get("at") or 0
             started = stamp(data.get("started_at")) or created
             ended = stamp(data.get("finished_at")) or finished.get("at") or (
@@ -204,6 +294,8 @@ class Records:
             message = data.get("message") or ""
             if not title and session.get("turns", 0) <= 1:
                 title = session.get("title")
+            if message.startswith("你是免费的"):
+                message = message.partition("\n")[2]
             request = message.strip()
             is_review = (title or "").startswith("Agent Bridge 进度检查") or "【Bridge 实况快照】" in request
             result = data.get("result_text") or ""
@@ -222,6 +314,8 @@ class Records:
                 "transcript": home / "transcripts" / f"{session_id}.jsonl" if re.fullmatch(r"sess_[a-z0-9]+", session_id) else None,
                 "result_path": home / "results" / f"{task_id}.txt",
             }
+            if raw_status in ACTIVE:
+                row["owner"] = data.get("owner_pid"), data.get("owner_create_time")
             old = tasks.get(task_id)
             if not old or (bool(data), max(ended, created)) >= (bool(old["request"]), old["created_at"]):
                 tasks[task_id] = row
@@ -229,13 +323,13 @@ class Records:
     @staticmethod
     def brief(row, with_activity=False):
         result = {key: value for key, value in row.items()
-                  if key not in {"result", "request", "files", "transcript", "result_path"}}
+                  if key not in {"result", "request", "files", "transcript", "result_path", "owner"}}
         if with_activity:
             result["activity"] = activity(row["transcript"], row["started_at"]) if row["transcript"] else []
         return result
 
-    def index(self, query):
-        rows = self.collect()
+    def index(self, query, *, wait_for_history=False):
+        rows, history_status = self.snapshot(wait_for_history=wait_for_history)
         counts = Counter(row["status"] for row in rows)
         search = query.get("q", "").strip().casefold()
         status = query.get("status", "")
@@ -259,7 +353,7 @@ class Records:
         active = [row for row in rows if row["status"] in ACTIVE or row["status"] == "unconfirmed"]
         latest_review = next((row for row in rows if row["review"]), None)
         return {
-            "updated_at": datetime.now().timestamp(), "total": len(rows), "counts": dict(counts),
+            "updated_at": datetime.now().timestamp(), "history": history_status, "total": len(rows), "counts": dict(counts),
             "page": page, "page_count": page_count, "filtered": len(filtered),
             "active": [self.brief(row, True) for row in active],
             "rows": [self.brief(row) for row in filtered[(page - 1) * page_size:page * page_size]],
@@ -269,7 +363,8 @@ class Records:
         }
 
     def detail(self, task_id):
-        row = next((row for row in self.collect() if row["id"] == task_id), None)
+        rows, _ = self.snapshot()
+        row = next((row for row in rows if row["id"] == task_id), None)
         if not row:
             return None
         result = row["result"]
